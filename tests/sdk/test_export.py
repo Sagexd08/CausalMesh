@@ -113,6 +113,19 @@ def _write_run(directory: Path, artifact: dict[str, Any]) -> None:
     (directory / "run.json").write_text(json.dumps(artifact), encoding="utf-8")
 
 
+def test_task_mandate_json_round_trips_with_exact_schema() -> None:
+    mandate = _mandate(
+        mandate_id="mandate-json",
+        task_id="task-json",
+        allowed_tools=frozenset({"write_file"}),
+        allowed_paths=("src/",),
+        expires_at_us=1234,
+    )
+    assert TaskMandate.from_dict(mandate.to_dict()) == mandate
+    with pytest.raises(ValueError, match="exactly these fields"):
+        TaskMandate.from_dict({**mandate.to_dict(), "unexpected": True})
+
+
 class TestCleanExport:
     def test_task_mandate_allows_in_scope_action(self, tmp_path: Path) -> None:
         mesh = _session(

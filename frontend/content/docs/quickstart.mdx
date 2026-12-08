@@ -119,6 +119,35 @@ A smoke collection answers only "does the machinery run end to end". With
 one repetition per cell it estimates nothing, and the profile's own
 docstring says so.
 
+## Gate a coding agent's tool calls
+
+`causalmesh serve` can put the existing policy gate in front of registered
+tools, constrain those calls with a principal-signed task mandate, and retain a
+verifiable run. First create a mandate JSON and trusted public-key directory
+using the [adoption guide](https://github.com/Sagexd08/CausalMesh/blob/main/docs/adoption.md):
+
+```bash
+CAUSALMESH_AGENT_TOKENS="agent=${CAUSALMESH_AGENT_TOKEN}" causalmesh serve \
+  --tools ./causalmesh_tools.py:register \
+  --mandate mandate.json --trusted-principals trusted \
+  --evidence-dir evidence/run-42 --public-keys-dir verification-keys/run-42
+```
+
+The token must be a generated random value. Route the agent's tool calls
+through this endpoint and stop it gracefully to export `run.json`. Transfer the
+public verification keys separately, then check the artifact:
+
+```bash
+causalmesh verify --run evidence/run-42 \
+  --keys verification-keys/run-42 --require-keys
+```
+
+This constrains only calls routed through registered tools. The mandate expiry
+uses the session's logical call clock, and the authenticated principal is the
+key that signed the mandate; it does not identify the person who held that key.
+An abrupt server termination leaves the durable event chain but not the
+`run.json` export.
+
 ## Verify a chain offline
 
 ```bash
@@ -130,7 +159,7 @@ causalmesh verify --run path/to/a/run_dir   # one exported run, anywhere
 The last form is the one that matters for an audit: it needs no checkout, no
 index and no relay — just the directory. That is the clean-room check (§82).
 When the run contains a signed task mandate, verification also checks each
-recorded SDK tool action against its allowed tools, paths, and expiry. An
+recorded SDK or served tool action against its allowed tools, paths, and expiry. An
 out-of-scope attempt verifies only when its event records a denial.
 
 This checks the signed records that were exported. It does not prove that every

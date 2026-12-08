@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from causalmesh.crypto.attestation import MANDATE_DOMAIN, sign_statement, verify_statement
 from causalmesh.crypto.keys import KeyPair
 from causalmesh.policy.resource import Resource, path_match_key
+
+if TYPE_CHECKING:
+    from causalmesh.hooks.lifecycle import GateDecision
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
@@ -84,7 +88,12 @@ class TaskMandate:
             task_id=task_id,
         )
         return cls(
-            **unsigned.signing_payload(),
+            mandate_id=unsigned.mandate_id,
+            allowed_tools=unsigned.allowed_tools,
+            allowed_paths=unsigned.allowed_paths,
+            expires_at_us=unsigned.expires_at_us,
+            principal_id=unsigned.principal_id,
+            task_id=unsigned.task_id,
             signature=sign_statement(signing_key, MANDATE_DOMAIN, unsigned.signing_payload()),
         )
 
@@ -106,6 +115,55 @@ class TaskMandate:
     def to_dict(self) -> dict[str, object]:
         return {**self.signing_payload(), "signature": self.signature}
 
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> TaskMandate:
+        """Load the exact JSON shape emitted by :meth:`to_dict`."""
+        fields = {
+            "mandate_id",
+            "allowed_tools",
+            "allowed_paths",
+            "expires_at_us",
+            "principal_id",
+            "task_id",
+            "signature",
+        }
+        if not isinstance(value, Mapping) or set(value) != fields:
+            raise ValueError(
+                f"mandate must contain exactly these fields: {', '.join(sorted(fields))}"
+            )
+        tools, paths = value["allowed_tools"], value["allowed_paths"]
+        if (
+            not isinstance(tools, list)
+            or not all(isinstance(tool, str) for tool in tools)
+            or not isinstance(paths, list)
+            or not all(isinstance(path, str) for path in paths)
+        ):
+            raise ValueError("allowed_tools and allowed_paths must be arrays of strings")
+        mandate_id = value["mandate_id"]
+        principal_id = value["principal_id"]
+        task_id = value["task_id"]
+        expires_at_us = value["expires_at_us"]
+        if (
+            not isinstance(mandate_id, str)
+            or not isinstance(principal_id, str)
+            or not isinstance(task_id, str)
+        ):
+            raise ValueError("mandate_id, principal_id and task_id must be strings")
+        if isinstance(expires_at_us, bool) or not isinstance(expires_at_us, int):
+            raise ValueError("expires_at_us must be an integer logical timestamp")
+        signature = value["signature"]
+        if signature is not None and not isinstance(signature, str):
+            raise ValueError("signature must be a string or null")
+        return cls(
+            mandate_id=mandate_id,
+            allowed_tools=frozenset(tools),
+            allowed_paths=tuple(paths),
+            expires_at_us=expires_at_us,
+            principal_id=principal_id,
+            task_id=task_id,
+            signature=signature,
+        )
+
     def refusal(
         self,
         *,
@@ -113,7 +171,7 @@ class TaskMandate:
         resources: tuple[Resource, ...],
         now_us: int,
         path_key: Callable[[str], str] | None = None,
-    ):
+    ) -> GateDecision | None:
         """Return a pre-action refusal, or ``None`` when this mandate permits the call."""
         from causalmesh.hooks.lifecycle import GateDecision
 

@@ -18,7 +18,9 @@ import uvicorn
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+from causalmesh import TaskMandate, Tool
 from causalmesh.cli.main import app
+from causalmesh.crypto.keys import KeyPair
 from tls_certs import make_cert
 
 pytestmark = [pytest.mark.integration]
@@ -179,3 +181,90 @@ class TestOutputIsAscii:
 def test_the_recorded_app_answers_readiness(root: Path, recorder: Recorder) -> None:
     assert serve(root).exit_code == 0
     assert TestClient(recorder.apps[0]).get("/readyz").json() == {"status": "ready"}
+
+
+def test_serve_refuses_to_reuse_an_evidence_directory(root: Path, recorder: Recorder) -> None:
+    evidence = root / "existing-run"
+    evidence.mkdir()
+    (evidence / "run.json").write_text("preserve", encoding="utf-8")
+
+    result = serve(root, "--evidence-dir", str(evidence))
+
+    assert result.exit_code == 2
+    assert recorder.apps == []
+    assert (evidence / "run.json").read_text(encoding="utf-8") == "preserve"
+
+
+def test_signed_mandate_and_durable_run_are_available_from_serve(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    issuer = KeyPair.derive(b"serve-mandate-seed-0123456789", "alice")
+    mandate = TaskMandate.issue(
+        signing_key=issuer,
+        mandate_id="mandate-1",
+        task_id="task-1",
+        allowed_tools=frozenset({"write_file"}),
+        allowed_paths=("src/",),
+        expires_at_us=10**18,
+    )
+    mandate_path = root / "mandate.json"
+    mandate_path.write_text(json.dumps(mandate.to_dict()), encoding="utf-8")
+    trusted = root / "trusted"
+    trusted.mkdir()
+    (trusted / "alice.pub").write_text(issuer.public_key_hex, encoding="ascii")
+    evidence, public_keys = root / "evidence", root / "public-keys"
+    handlers: list[str] = []
+
+    def run(application: Any, **_: Any) -> None:
+        mesh = application.state.mesh
+        mesh.register_tool(
+            Tool(
+                name="write_file",
+                handler=lambda path: handlers.append(path) or "written",
+                kind="filesystem",
+                mutating=True,
+                resource_args=["path"],
+            )
+        )
+        response = TestClient(application).post(
+            "/v1/tools/write_file/execute",
+            headers={"Authorization": "Bearer " + "t" * 20},
+            json={"agent_id": "agent", "arguments": {"path": "src/a.py"}},
+        )
+        assert response.status_code == 200, response.text
+        denied = TestClient(application).post(
+            "/v1/tools/write_file/execute",
+            headers={"Authorization": "Bearer " + "t" * 20},
+            json={"agent_id": "agent", "arguments": {"path": "production/a.py"}},
+        )
+        assert denied.status_code == 403
+        assert handlers == ["src/a.py"]
+
+    monkeypatch.setattr(uvicorn, "run", run)
+
+    result = serve(
+        root,
+        "--mandate",
+        str(mandate_path),
+        "--trusted-principals",
+        str(trusted),
+        "--evidence-dir",
+        str(evidence),
+        "--public-keys-dir",
+        str(public_keys),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (evidence / "chain.jsonl").is_file()
+    assert (evidence / "run.json").is_file()
+    assert (public_keys / "principal__alice.pub").is_file()
+    artifact = json.loads((evidence / "run.json").read_text(encoding="utf-8"))
+    event = artifact["chain"][0]["event"]
+    payload = event["payload"]
+    assert event["identity"]["task_id"] == "task-1"
+    assert payload["mandate"]["mandate_id"] == "mandate-1"
+    assert artifact["chain"][1]["event"]["payload"]["rule"] == "mandate_resource"
+    verified = runner.invoke(app, ["verify", "--run", str(evidence), "--keys", str(public_keys)])
+    assert verified.exit_code == 0, verified.output

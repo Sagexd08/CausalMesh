@@ -112,6 +112,53 @@ privileges, so name only code you would deploy. `--ssl-certfile` and `--ssl-keyf
 serve HTTPS (a non-loopback bind without them warns, and `--require-tls` refuses).
 See `docs/security.md` for what is and is not protected.
 
+For a signed, task-scoped run, provide the issuer's public key ring and the signed
+mandate. The SDK creates the mandate; the seed stays with the issuer:
+
+```python
+import json
+from pathlib import Path
+
+from causalmesh import TaskMandate
+from causalmesh.crypto.keys import KeyPair
+
+issuer = KeyPair.from_seed_file("identity.keys/alice.key", actor_id="alice")
+mandate = TaskMandate.issue(
+    signing_key=issuer,
+    mandate_id="mandate-42",
+    task_id="fix-parser-bug",
+    allowed_tools=frozenset({"write_file"}),
+    allowed_paths=("src/parser/",),
+    expires_at_us=100_000_000,
+)
+Path("mandate.json").write_text(json.dumps(mandate.to_dict()), encoding="utf-8")
+Path("trusted").mkdir(exist_ok=True)
+Path("trusted/alice.pub").write_text(issuer.public_key_hex + "\n", encoding="ascii")
+```
+
+Then start `serve` with a real agent-bound token and the registered tool:
+
+```bash
+CAUSALMESH_AGENT_TOKENS="agent=${CAUSALMESH_AGENT_TOKEN}" causalmesh serve \
+  --tools ./causalmesh_tools.py:register \
+  --mandate mandate.json --trusted-principals trusted \
+  --evidence-dir evidence/run-42 --public-keys-dir verification-keys/run-42
+```
+
+Set `CAUSALMESH_AGENT_TOKEN` to a generated random value before running this
+command. `evidence/run-42` and `verification-keys/run-42` must be new or empty
+directories.
+
+`--evidence-dir` flushes signed records as actions happen and writes `run.json`
+after a graceful shutdown. Send the public key directory to the reviewer over a
+separate trusted channel, then verify with
+`causalmesh verify --run evidence/run-42 --keys verification-keys/run-42
+--require-keys`. The mandate's expiry uses the SDK logical clock (call sequence),
+not elapsed wall time. The gateway only controls calls that pass through its
+registered tools; it does not prove the agent's real-world identity or capture
+actions taken outside that boundary. A forced process kill leaves the durable
+JSONL chain but does not produce `run.json` for the offline verifier.
+
 ### With Docker Compose
 
 In your own project, next to your `causalmesh.yaml`:

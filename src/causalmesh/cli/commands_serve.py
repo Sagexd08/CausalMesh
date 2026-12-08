@@ -10,6 +10,7 @@ reached it, it had no authentication, and it still carried defects fixed here.
 
 from __future__ import annotations
 
+import json
 import signal
 import time
 from pathlib import Path
@@ -29,6 +30,26 @@ def serve_command(
     port: Annotated[int, typer.Option("--port", envvar="CAUSALMESH_PORT")] = 8420,
     root_option: Annotated[Path | None, typer.Option("--root")] = None,
     run_id: Annotated[str, typer.Option("--run-id")] = "serve",
+    mandate_file: Annotated[
+        Path | None,
+        typer.Option("--mandate", help="Signed TaskMandate JSON file to enforce for tool actions."),
+    ] = None,
+    principal_keys: Annotated[
+        Path | None,
+        typer.Option("--trusted-principals", help="Public key ring that anchors mandate issuers."),
+    ] = None,
+    evidence_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--evidence-dir", help="Persist the chain here and export run.json on shutdown."
+        ),
+    ] = None,
+    public_keys_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--public-keys-dir", help="Write public verification keys for separate distribution."
+        ),
+    ] = None,
     upstream: Annotated[
         str | None,
         typer.Option(
@@ -178,9 +199,11 @@ def serve_command(
         fail("uvicorn is required: pip install 'causalmesh[server]'")
         raise typer.Exit(Exit.USAGE) from None
 
+    from causalmesh.crypto.keyring import KeyRingError, load_key_ring
     from causalmesh.policy.contract import Contract, ContractError
     from causalmesh.sdk.config import load_sdk_config
     from causalmesh.sdk.errors import ConfigurationError
+    from causalmesh.sdk.mandate import TaskMandate
     from causalmesh.sdk.mesh import CausalMesh
     from causalmesh.server.app import create_app
     from causalmesh.server.credentials import (
@@ -309,7 +332,74 @@ def serve_command(
             fail(str(exc), hint="Fix causalmesh.yaml, then run this again.")
             raise typer.Exit(Exit.USAGE) from None
 
-    mesh = CausalMesh(contract=contract, run_id=run_id, agent_id=default_agent)
+    if mandate_file is not None and principal_keys is None:
+        fail("--mandate requires --trusted-principals")
+        raise typer.Exit(Exit.USAGE)
+    if principal_keys is not None and not principal_keys.exists():
+        fail(f"--trusted-principals: no key ring at {principal_keys}")
+        raise typer.Exit(Exit.USAGE)
+    if mandate_file is not None and not mandate_file.is_file():
+        fail(f"--mandate: no file at {mandate_file}")
+        raise typer.Exit(Exit.USAGE)
+    if (
+        evidence_dir is not None
+        and evidence_dir.exists()
+        and (not evidence_dir.is_dir() or any(evidence_dir.iterdir()))
+    ):
+        fail(
+            f"--evidence-dir must be empty so existing run data is not overwritten: {evidence_dir}"
+        )
+        raise typer.Exit(Exit.USAGE)
+    if (
+        public_keys_dir is not None
+        and public_keys_dir.exists()
+        and (not public_keys_dir.is_dir() or any(public_keys_dir.iterdir()))
+    ):
+        fail(
+            f"--public-keys-dir must be empty so existing trust material is not overwritten: {public_keys_dir}"
+        )
+        raise typer.Exit(Exit.USAGE)
+    if evidence_dir is not None and public_keys_dir is not None:
+        evidence_path = evidence_dir.resolve()
+        keys_path = public_keys_dir.resolve()
+        if (
+            evidence_path == keys_path
+            or evidence_path.is_relative_to(keys_path)
+            or keys_path.is_relative_to(evidence_path)
+        ):
+            fail("--evidence-dir and --public-keys-dir must be separate directory trees")
+            raise typer.Exit(Exit.USAGE)
+    mandate = None
+    trusted_principals = None
+    try:
+        if principal_keys is not None:
+            trusted_principals = load_key_ring(principal_keys).keys
+        if mandate_file is not None:
+            raw_mandate = json.loads(mandate_file.read_text(encoding="utf-8"))
+            if not isinstance(raw_mandate, dict):
+                raise ValueError("mandate JSON must be an object")
+            mandate = TaskMandate.from_dict(raw_mandate)
+    except (OSError, ValueError, KeyRingError) as exc:
+        fail(f"cannot load mandate/trust input: {exc}")
+        raise typer.Exit(Exit.USAGE) from None
+    mesh = None
+    try:
+        mesh = CausalMesh(
+            contract=contract,
+            run_id=run_id,
+            agent_id=default_agent,
+            task_id=mandate.task_id if mandate else "sdk-task",
+            mandate=mandate,
+            trusted_principals=trusted_principals,
+            persist_to=evidence_dir,
+        )
+        if public_keys_dir is not None:
+            mesh.export_public_keys(public_keys_dir)
+    except (ConfigurationError, OSError, ValueError) as exc:
+        if mesh is not None:
+            mesh.close()
+        fail(f"cannot initialize evidenced session: {exc}")
+        raise typer.Exit(Exit.USAGE) from None
 
     # Imports and runs operator code, by explicit request only (server/tools.py).
     loaded: list[str] = []
@@ -317,6 +407,7 @@ def serve_command(
         try:
             loaded.extend(load_tools(mesh, spec, index=index))
         except ToolLoadError as exc:
+            mesh.close()
             fail(str(exc), hint="See `causalmesh serve --help` for the --tools forms.")
             raise typer.Exit(Exit.USAGE) from None
 
@@ -337,6 +428,7 @@ def serve_command(
             rate_limit_per_minute=rate_limit,
         )
     except ValueError as exc:
+        mesh.close()
         fail(
             str(exc),
             hint="Check --upstream (an http:// or https:// URL), --agent-token and --tokens-file.",
@@ -364,7 +456,12 @@ def serve_command(
     else:
         note("no --upstream set; calls are gated and recorded, and get a stub reply")
     note("POST /v1/chat/completions, /v1/tools/NAME/execute  |  GET /health, /readyz  |  Ctrl-C")
-    note("evidence is held in this process only; it is gone when the server stops")
+    if evidence_dir is None:
+        note("evidence is held in this process only; use --evidence-dir to persist and export it")
+    else:
+        note(f"signed events persist under {evidence_dir}; run.json exports on shutdown")
+    if mandate is not None:
+        note(f"enforcing signed mandate {mandate.mandate_id} for task {mandate.task_id}")
 
     # Access logging is ours (method, path, status: never headers or bodies),
     # so uvicorn's is off. Every configured secret is scrubbed from what is written.
@@ -402,7 +499,17 @@ def serve_command(
             **ssl_options,
         )
     finally:
+        export_error = None
+        if evidence_dir is not None:
+            try:
+                mesh.export(evidence_dir)
+            except (OSError, ValueError) as exc:
+                fail(f"could not export run evidence: {exc}")
+                export_error = exc
+        mesh.close()
         if restore_sighup is not None:
             signal.signal(*restore_sighup)
         restore_logging()
+        if export_error is not None:
+            raise typer.Exit(Exit.FAILED) from export_error
     raise typer.Exit(Exit.OK)
