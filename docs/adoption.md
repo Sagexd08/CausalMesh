@@ -140,6 +140,7 @@ Then start `serve` with a real agent-bound token and the registered tool:
 
 ```bash
 CAUSALMESH_AGENT_TOKENS="agent=${CAUSALMESH_AGENT_TOKEN}" causalmesh serve \
+  --runtime-instance-id coding-node-01 \
   --tools ./causalmesh_tools.py:register \
   --mandate mandate.json --trusted-principals trusted \
   --evidence-dir evidence/run-42 --public-keys-dir verification-keys/run-42
@@ -147,7 +148,9 @@ CAUSALMESH_AGENT_TOKENS="agent=${CAUSALMESH_AGENT_TOKEN}" causalmesh serve \
 
 Set `CAUSALMESH_AGENT_TOKEN` to a generated random value before running this
 command. `evidence/run-42` and `verification-keys/run-42` must be new or empty
-directories.
+directories. Choose a stable, unique `--runtime-instance-id` for each running
+gateway instance; it is recorded in signed events as an operator-assigned label,
+not as hardware attestation.
 
 `--evidence-dir` flushes signed records as actions happen and writes `run.json`
 after a graceful shutdown. Send the public key directory to the reviewer over a
@@ -158,6 +161,24 @@ not elapsed wall time. The gateway only controls calls that pass through its
 registered tools; it does not prove the agent's real-world identity or capture
 actions taken outside that boundary. A forced process kill leaves the durable
 JSONL chain but does not produce `run.json` for the offline verifier.
+
+While the gateway is running, a caller in an authenticated deployment can
+inspect its actual coverage at `GET /v1/coverage`. The response distinguishes
+gate enforcement mode from whether restrictions are configured, and reports
+the active contract arm, mandate enforcement, identity posture for that request, the
+registered tools routed through the gateway, checkpoint rules and handler
+posture (including whether trusted reviewer attestations can authorize an
+approval), whether the evidence chain is durable, and explicit uncovered paths.
+Tool mutability and resource declarations are operator configuration; the
+gateway does not inspect handler behavior. The report identifies tools declared
+non-mutating that bypass contract policy checks (a signed task mandate may still
+restrict them) and tools relying on the deprecated path-only resource fallback,
+which cannot infer non-path argument names.
+Rules with no handler use fail-closed auto-denial. It omits mandate path scopes, key
+material, filesystem locations, and tool argument schemas. The response is
+always marked `partial`: it cannot prove completeness outside the gateway or
+prove a physical person's identity from a signing key. `/health` and `/readyz`
+remain unauthenticated and do not reveal this inventory.
 
 ### With Docker Compose
 

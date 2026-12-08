@@ -13,7 +13,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any, Protocol, TextIO
+from typing import Any, Protocol, TextIO, cast
 
 from causalmesh.crypto.attestation import CHECKPOINT_DOMAIN, checkpoint_statement, sign_statement
 from causalmesh.crypto.keys import KeyPair
@@ -77,6 +77,29 @@ class SignedCheckpointHandler:
         self, *, agent_id: str, resource: Resource, checkpoint: Checkpoint, now_us: int
     ) -> tuple[bool, str]:
         return self.handler.decide(
+            agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
+        )
+
+    def decide_with_context(
+        self,
+        *,
+        agent_id: str,
+        resource: Resource,
+        checkpoint: Checkpoint,
+        now_us: int,
+        context: Mapping[str, Any],
+    ) -> tuple[bool, str]:
+        contextual = getattr(self.handler, "decide_with_context", None)
+        if callable(contextual):
+            result = contextual(
+                agent_id=agent_id,
+                resource=resource,
+                checkpoint=checkpoint,
+                now_us=now_us,
+                context=context,
+            )
+            return cast(tuple[bool, str], result)
+        return self.decide(
             agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
         )
 
@@ -314,9 +337,20 @@ def evaluate_checkpoints(
             continue
         if not _when_matches(checkpoint.when, resource):
             continue
-        approved, reason = handler.decide(
-            agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
-        )
+        context = dict(attestation_context or {})
+        contextual = getattr(handler, "decide_with_context", None)
+        if callable(contextual):
+            approved, reason = contextual(
+                agent_id=agent_id,
+                resource=resource,
+                checkpoint=checkpoint,
+                now_us=now_us,
+                context=context,
+            )
+        else:
+            approved, reason = handler.decide(
+                agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
+            )
         if not isinstance(approved, bool) or not isinstance(reason, str):
             return CheckpointDecision(
                 approved=False,

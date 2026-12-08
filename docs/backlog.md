@@ -1513,3 +1513,25 @@ and `EXPLORATORY` are defined but applied by nothing yet.
 analysis code frozen at a commit, and the confirmatory collection run; then
 the gate in `reporting/report.py` lifted for tables computed from that
 collection and that code only.
+
+## First-product PRD gaps
+
+### Role-based policy and signing-key administration
+
+**Status: not built.** `causalmesh.yaml` is a local policy file and the
+gateway has no administrator identity or role model. The `roles` in the
+contract are agent execution roles, not administrative roles. File ownership
+and a verifier keyring do not prove who was authorized to change policy or
+signing keys, and the event chain does not audit those changes.
+
+**Why it remains open:** a credible implementation needs an explicit trust
+source and threat boundary for administrators (for example, OS/CI identity or
+an identity provider), plus a protected policy-change path and an audit record
+that survives the authority being audited. A local role enum or filesystem
+permission check alone would imply a guarantee it cannot provide.
+
+**What it would take:** decide the administrator trust root and compromise
+boundary, then implement and test one authorized policy-change path, refusal
+for unauthorized changes, signed/auditable change evidence, and offline
+verification. Until then policy and key changes are controlled by whoever can
+change the host files or launch the process.

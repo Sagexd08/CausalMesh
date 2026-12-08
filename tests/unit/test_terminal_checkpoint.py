@@ -86,6 +86,16 @@ class TestAnswers:
         approved, reason = ask(h)
         assert approved is False
         assert "denied" in reason
+        assert "outcome=denied" in reason
+
+    def test_explicit_cancel_is_a_distinguishable_refusal(self) -> None:
+        h, _ = handler("cancel\n")
+
+        approved, reason = ask(h)
+
+        assert approved is False
+        assert "outcome=cancelled" in reason
+        assert h.decisions()[0]["outcome"] == "cancelled"
 
     @pytest.mark.parametrize("text", ["", "ok", "yep", "y es", "1", "true", "approve"])
     def test_nothing_but_yes_or_no_is_an_approval(self, text: str) -> None:
@@ -250,7 +260,7 @@ class TestDecisionsLog:
         log = h.decisions()
         assert [entry["agent_id"] for entry in log] == ["a1", "a2"]
         assert [entry["approved"] for entry in log] == [True, False]
-        assert [entry["outcome"] for entry in log] == ["answered", "answered"]
+        assert [entry["outcome"] for entry in log] == ["answered", "denied"]
         assert log[1]["resource"]["identity"] == "path:src/b.py"
         assert log[0]["now_us"] == NOW
         assert [entry["sequence"] for entry in log] == [1, 2]

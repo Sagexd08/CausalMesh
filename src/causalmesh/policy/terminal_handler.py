@@ -55,6 +55,7 @@ _MAX_SHOWN = 160
 
 _YES = frozenset({"y", "yes"})
 _NO = frozenset({"n", "no"})
+_CANCEL = frozenset({"cancel"})
 
 
 def ascii_escape(text: object, *, limit: int = _MAX_SHOWN) -> str:
@@ -146,7 +147,32 @@ class TerminalCheckpointHandler:
     ) -> tuple[bool, str]:
         """Ask the person. Approval needs an explicit yes; everything else refuses."""
         with self._lock:
-            approved, reason, outcome = self._ask(agent_id, resource, checkpoint)
+            approved, reason, outcome = self._ask(agent_id, resource, checkpoint, {})
+            self._decisions.append(
+                {
+                    "agent_id": agent_id,
+                    "approved": approved,
+                    "checkpoint": checkpoint.to_dict(),
+                    "now_us": now_us,
+                    "outcome": outcome,
+                    "reason": reason,
+                    "resource": resource.to_dict(),
+                    "sequence": len(self._decisions) + 1,
+                }
+            )
+            return approved, reason
+
+    def decide_with_context(
+        self,
+        *,
+        agent_id: str,
+        resource: Resource,
+        checkpoint: Checkpoint,
+        now_us: int,
+        context: Any,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            approved, reason, outcome = self._ask(agent_id, resource, checkpoint, context)
             self._decisions.append(
                 {
                     "agent_id": agent_id,
@@ -171,7 +197,11 @@ class TerminalCheckpointHandler:
     # ------------------------------------------------------------------ #
 
     def _ask(
-        self, agent_id: str, resource: Resource, checkpoint: Checkpoint
+        self,
+        agent_id: str,
+        resource: Resource,
+        checkpoint: Checkpoint,
+        context: dict[str, Any],
     ) -> tuple[bool, str, str]:
         required = ascii_escape(checkpoint.require)
         if self._eof:
@@ -184,13 +214,13 @@ class TerminalCheckpointHandler:
         deadline = time.monotonic() + self._timeout_s
         sequence = len(self._decisions) + 1
         try:
-            self._show_question(agent_id, resource, checkpoint, sequence)
+            self._show_question(agent_id, resource, checkpoint, sequence, context)
         except (OSError, ValueError):
             return self._refuse("could not show the prompt; refusing", "no_output", required)
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                self._write("Approve? [y/N]: ")
+                self._write("Approve? [y/N/cancel]: ")
             except (OSError, ValueError):
                 return self._refuse("could not show the prompt; refusing", "no_output", required)
 
@@ -207,25 +237,38 @@ class TerminalCheckpointHandler:
 
             answer = str(line).strip().lower()
             if answer in _YES:
-                return True, f"approved by a person at the terminal ({required})", "answered"
+                return (
+                    True,
+                    f"outcome=approved; approved by a person at the terminal ({required})",
+                    "answered",
+                )
             if answer in _NO:
                 return self._refuse(
-                    f"denied by a person at the terminal ({required})", "answered", required
+                    f"denied by a person at the terminal ({required})", "denied", required
+                )
+            if answer in _CANCEL:
+                return self._refuse(
+                    f"review cancelled by a person at the terminal ({required})",
+                    "cancelled",
+                    required,
                 )
             self._say(f"(please answer y or n; attempt {attempt} of {self._max_attempts})")
 
         return self._refuse(
-            f"no valid answer after {self._max_attempts} attempt(s); refusing",
-            "invalid",
-            required,
+            f"no valid answer after {self._max_attempts} attempt(s); refusing", "invalid", required
         )
 
     @staticmethod
     def _refuse(reason: str, outcome: str, required: str) -> tuple[bool, str, str]:
-        return False, f"{reason} ({required})", outcome
+        return False, f"outcome={outcome}; {reason} ({required})", outcome
 
     def _show_question(
-        self, agent_id: str, resource: Resource, checkpoint: Checkpoint, sequence: int
+        self,
+        agent_id: str,
+        resource: Resource,
+        checkpoint: Checkpoint,
+        sequence: int,
+        context: dict[str, Any],
     ) -> None:
         when = ", ".join(
             f"{ascii_escape(key)}={ascii_escape(value)}"
@@ -235,7 +278,14 @@ class TerminalCheckpointHandler:
             "",
             f"=== checkpoint #{sequence}: human approval required ===",
             f"agent:    {ascii_escape(agent_id)}",
+            f"principal: {ascii_escape(context.get('principal_id') or 'unknown')}",
+            f"task/run: {ascii_escape(context.get('task_id') or 'unknown')}/{ascii_escape(context.get('run_id') or 'unknown')}",
+            f"mandate:  {ascii_escape(context.get('mandate_id') or 'unknown')}",
+            f"tool:     {ascii_escape(context.get('tool') or 'unknown')}",
+            f"policy:   {ascii_escape(context.get('policy_version') or 'unknown')}",
+            f"target:   {ascii_escape(resource.describe())}",
             f"resource: {ascii_escape(resource.describe())}",
+            f"reason:   {ascii_escape(checkpoint.require)}",
             f"kind:     {ascii_escape(resource.kind.value)}",
             f"rule:     on={ascii_escape(checkpoint.on)}"
             f" require={ascii_escape(checkpoint.require)}" + (f" when {when}" if when else ""),

@@ -248,6 +248,8 @@ def test_signed_mandate_and_durable_run_are_available_from_serve(
         root,
         "--mandate",
         str(mandate_path),
+        "--runtime-instance-id",
+        "agent-host-1",
         "--trusted-principals",
         str(trusted),
         "--evidence-dir",
@@ -266,5 +268,152 @@ def test_signed_mandate_and_durable_run_are_available_from_serve(
     assert event["identity"]["task_id"] == "task-1"
     assert payload["mandate"]["mandate_id"] == "mandate-1"
     assert artifact["chain"][1]["event"]["payload"]["rule"] == "mandate_resource"
+    assert artifact["chain"][1]["event"]["payload"]["runtime_instance_id"] == "agent-host-1"
     verified = runner.invoke(app, ["verify", "--run", str(evidence), "--keys", str(public_keys)])
     assert verified.exit_code == 0, verified.output
+
+
+def test_checkpoint_prompt_requires_a_complete_trusted_reviewer_setup(
+    root: Path, recorder: Recorder
+) -> None:
+    (root / "causalmesh.yaml").write_text(
+        "version: 1\nroles: []\npolicy:\n  arm: C3\n  checkpoints:\n"
+        "    - on: path\n      require: human\nevidence:\n  sign: false\n",
+        encoding="utf-8",
+    )
+    result = serve(root, "--checkpoint-prompt")
+    assert result.exit_code == 2
+    assert recorder.apps == []
+    assert "--reviewer-id" in result.output
+
+
+def test_checkpoint_prompt_recognizes_async_callable_objects() -> None:
+    from causalmesh.gateway.tool import is_async_callable
+
+    async def async_function() -> None:
+        pass
+
+    class AsyncCallable:
+        async def __call__(self) -> None:
+            pass
+
+    assert is_async_callable(async_function)
+    assert is_async_callable(AsyncCallable())
+    assert not is_async_callable(lambda: None)
+
+
+def test_checkpoint_reviewer_seed_must_be_outside_public_key_export_directory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from causalmesh.cli import commands_serve
+
+    (root / "causalmesh.yaml").write_text(
+        "version: 1\nroles: []\npolicy:\n  arm: C3\n  checkpoints:\n"
+        "    - on: path\n      require: human\nevidence:\n  sign: false\n",
+        encoding="utf-8",
+    )
+    export_dir = root / "public-keys"
+    export_dir.mkdir()
+    seed_path = export_dir / "reviewer.seed"
+    seed_path.write_bytes(bytes(range(32)))
+    monkeypatch.setattr(commands_serve, "_stdin_is_tty", lambda: True)
+
+    result = serve(
+        root,
+        "--checkpoint-prompt",
+        "--reviewer-id",
+        "reviewer",
+        "--reviewer-key",
+        str(seed_path),
+        "--trusted-reviewers",
+        str(root / "reviewers"),
+        "--public-keys-dir",
+        str(export_dir),
+    )
+
+    assert result.exit_code == 2
+    assert "--reviewer-key must be outside --public-keys-dir" in result.output
+
+
+def test_checkpoint_prompt_signs_action_bound_human_approval_and_exports_trust(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from causalmesh.cli import commands_serve
+    from causalmesh.policy import terminal_handler
+
+    (root / "causalmesh.yaml").write_text(
+        "version: 1\nroles:\n  - agent_id: agent\n    owns: [src/]\n"
+        "policy:\n  arm: C3\n  checkpoints:\n    - on: path\n      require: human\n"
+        "evidence:\n  sign: false\n",
+        encoding="utf-8",
+    )
+    reviewer_seed = bytes(range(32))
+    seed_path = root / "reviewer.seed"
+    seed_path.write_bytes(reviewer_seed)
+    reviewer = KeyPair.from_seed_file(seed_path, actor_id="reviewer")
+    reviewer_ring = root / "reviewers"
+    reviewer_ring.mkdir()
+    (reviewer_ring / "reviewer.pub").write_text(reviewer.public_key_hex, encoding="ascii")
+    monkeypatch.setattr(commands_serve, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(terminal_handler, "_is_tty", lambda _: True)
+    evidence, public_keys = root / "evidence", root / "public-keys"
+
+    def run(application: Any, **_: Any) -> None:
+        mesh = application.state.mesh
+        mesh.register_tool(
+            Tool(
+                name="write_file",
+                handler=lambda path: "ok",
+                kind="filesystem",
+                mutating=True,
+                resource_args=["path"],
+            )
+        )
+        response = TestClient(application).post(
+            "/v1/tools/write_file/execute",
+            headers={"Authorization": "Bearer " + "t" * 20},
+            json={"agent_id": "agent", "arguments": {"path": "src/a.py"}},
+        )
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setattr(uvicorn, "run", run)
+    result = runner.invoke(
+        app,
+        [
+            "serve",
+            "--root",
+            str(root),
+            "--api-token",
+            "t" * 20,
+            "--checkpoint-prompt",
+            "--reviewer-id",
+            "reviewer",
+            "--reviewer-key",
+            str(seed_path),
+            "--trusted-reviewers",
+            str(reviewer_ring),
+            "--evidence-dir",
+            str(evidence),
+            "--public-keys-dir",
+            str(public_keys),
+        ],
+        input="yes\n",
+    )
+    assert result.exit_code == 0, result.output
+    artifact = json.loads((evidence / "run.json").read_text(encoding="utf-8"))
+    payload = next(
+        entry["event"]["payload"]
+        for entry in artifact["chain"]
+        if entry["event"]["payload"].get("checkpoint_decisions")
+    )
+    decision = payload["checkpoint_decisions"][0]
+    assert decision["approved"] and decision["authenticated"]
+    assert decision["attestation"]["reviewer_id"] == "reviewer"
+    statement = decision["attestation"]["statement"]
+    assert statement["tool"] == "write_file"
+    assert statement["resource"]["identity"] == "path:src/a.py"
+    assert (public_keys / "reviewer__reviewer.pub").is_file()
+    for field in ("principal", "task/run", "mandate", "tool", "target", "policy", "reason"):
+        assert field in result.output

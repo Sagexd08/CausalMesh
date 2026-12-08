@@ -184,6 +184,25 @@ a row is only here if a test runs it.
 | 120 threads racing on a 50-call total run exactly 50 handlers, and four processes on one ledger file are granted exactly 50 holds | `tests/gateway/test_atomic_totals.py` |
 | An unhandled error on `/execute` returns a generic 500 with no exception text or traceback | `tests/server/test_errors.py::test_an_unhandled_error_is_a_generic_500_without_detail` (execute route only; other routes share the handler but are not separately tested) |
 
+Interactive checkpoint review is opt-in. `causalmesh serve --checkpoint-prompt` is
+accepted only for C3 contracts with checkpoint rules, an interactive stdin, and
+all four of `--reviewer-id`, `--reviewer-key` (a raw 32-byte seed),
+`--trusted-reviewers` (a separate public ring), and `--public-keys-dir`. Startup
+checks that the derived signing key equals that ring's reviewer trust root. The
+raw reviewer seed is held by the server process and is not encrypted by
+Causalmesh; protect its file and host accordingly. The terminal displays
+escaped ASCII action context; signed decisions bind the
+reviewer to the task/run, tool, resource, checkpoint, and reason. Refusal reasons
+begin with a machine-readable `outcome=` tag (`eof`, `timeout`, `invalid`,
+`no_tty`, `no_output`, `denied`, `cancelled`, or `approved`); the tag is part of
+the signed reason, preserving the existing checkpoint statement format. Typing
+`cancel` records a signed cancellation refusal; Ctrl+C or forced shutdown does
+not guarantee a decision record. The default remains automatic refusal. Async
+registered tools are refused in this mode because a
+synchronous terminal question must not block the server event loop. Agent and
+principal identity remain caller-asserted according to the configured credential
+mode; reviewer signatures authenticate the review decision, not the caller.
+
 Not protected:
 
 - **Reads.** A tool registered `mutating=False` bypasses the gate by design.

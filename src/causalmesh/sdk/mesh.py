@@ -311,6 +311,7 @@ class CausalMesh:
                     "run_id": self._run_id,
                     "principal_id": principal_id,
                     "mandate_id": mandate_id,
+                    "policy_version": self._policy_version,
                 },
                 require_authenticated_checkpoints=True,
             )

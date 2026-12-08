@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +20,8 @@ from fastapi.responses import JSONResponse
 
 from causalmesh import __version__
 from causalmesh.events.schema import EventIdentity, EventType
+from causalmesh.gateway.tool import is_async_callable
+from causalmesh.policy.checkpoints import AutoDenyHandler, SignedCheckpointHandler
 from causalmesh.policy.resource import Resource, ResourceError
 from causalmesh.sdk.errors import MissingResourceError, ToolNotFoundError, UnknownAgentError
 from causalmesh.sdk.mesh import CausalMesh
@@ -28,7 +30,14 @@ from .auth import Principal, make_auth_checker
 from .credentials import Credential, CredentialStore
 from .errors import register_error_handlers
 from .middleware import BodyLimitMiddleware
-from .models import ExecuteRequest, ExecuteResponse, ToolListResponse, ToolMeta
+from .models import (
+    CoverageResponse,
+    CoverageTool,
+    ExecuteRequest,
+    ExecuteResponse,
+    ToolListResponse,
+    ToolMeta,
+)
 from .observability import RequestIdMiddleware
 
 log = logging.getLogger(__name__)
@@ -36,6 +45,7 @@ log = logging.getLogger(__name__)
 # One megabyte covers any chat request a gate-and-record proxy should carry and
 # any tool arguments an agent should send; a larger limit is the operator's call.
 DEFAULT_MAX_BODY_BYTES = 1_048_576
+_RUNTIME_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -87,17 +97,22 @@ def _identity_source(principal: Principal) -> str:
     return "token-bound" if principal.agent_id else "asserted"
 
 
-def _identity_fields(principal: Principal) -> dict[str, str]:
+def _identity_fields(
+    principal: Principal, runtime_instance_id: str | None = None
+) -> dict[str, str]:
     """What the chain records about the caller: how the agent was established, and by what.
 
     `credential_id` is the operator's label for the token. It comes from
     configuration, so it is the same on every replay of the same run (nothing
     random, nothing time-based), and it is not derived from the token. It is
     left out when authentication is off, because then no credential acted.
+    The runtime-instance id is an operator-assigned label, not attestation.
     """
     fields = {"identity_source": _identity_source(principal)}
     if principal.label:
         fields["credential_id"] = principal.label
+    if runtime_instance_id is not None:
+        fields["runtime_instance_id"] = runtime_instance_id
     return fields
 
 
@@ -126,6 +141,7 @@ def create_app(
     api_tokens: set[str] | None = None,
     agent_tokens: Mapping[str, str] | None = None,
     auth_disabled: bool = False,
+    runtime_instance_id: str | None = None,
     upstream_base_url: str | None = None,
     upstream_api_key: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
@@ -146,6 +162,8 @@ def create_app(
     credentials: labelled tokens, each with an optional agent binding and expiry
         (`server/credentials.py`). The label is recorded in the chain as
         `credential_id`; it is chosen by the operator and is never the token.
+    runtime_instance_id: a stable operator-assigned label included in signed
+        tool and chat events; it does not attest the physical host.
     tokens_file: a YAML or JSON file of credentials that is re-read when it
         changes, so a token can be revoked, added or rotated without a restart.
         A malformed reload keeps the last good set (see `server/credentials.py`).
@@ -175,6 +193,13 @@ def create_app(
         )
     if max_body_bytes < 1:
         raise ValueError("max_body_bytes must be at least 1")
+    if runtime_instance_id is not None and (
+        not isinstance(runtime_instance_id, str)
+        or not _RUNTIME_INSTANCE_ID.fullmatch(runtime_instance_id)
+    ):
+        raise ValueError(
+            "runtime_instance_id must be 1-64 letters, digits, or . _ : -, starting with a letter or digit"
+        )
     upstream_host = _upstream_host(upstream_base_url) if upstream_base_url else None
     if mesh is None:
         mesh = CausalMesh.from_config(str(config_path))
@@ -241,6 +266,8 @@ def create_app(
     # For the operator's process: `serve` asks it to reload on SIGHUP and feeds
     # its `secrets()` to the log redactor.
     app.state.credentials = store
+    app.state.auth_disabled = auth_disabled
+    app.state.runtime_instance_id = runtime_instance_id
 
     # `CausalMesh` is not thread-safe: the relay's chain head, the gate's
     # verdict list and the event counter are plain state, and a call reads
@@ -285,6 +312,134 @@ def create_app(
         m: CausalMesh = app.state.mesh
         return {"ok": True, "run_id": m.run_id}
 
+    @app.get("/v1/coverage", response_model=CoverageResponse)
+    async def coverage(principal: Principal = Depends(auth_dep)) -> CoverageResponse:  # noqa: B008
+        """Report this deployment's mediated surface and explicit coverage limits."""
+        m: CausalMesh = app.state.mesh
+        contract = m.contract
+        checkpoint_policy = m._gate.policy
+        checkpoint_handler = checkpoint_policy.checkpoint_handler
+        has_checkpoints = bool(contract.checkpoints)
+        if not has_checkpoints:
+            checkpoint_mode = "no_rules"
+            checkpoint_handler_kind = "none"
+        elif isinstance(checkpoint_handler, AutoDenyHandler):
+            checkpoint_mode = "auto_deny"
+            checkpoint_handler_kind = "auto_deny"
+        else:
+            checkpoint_mode = "handler_configured"
+            checkpoint_handler_kind = (
+                "signed" if isinstance(checkpoint_handler, SignedCheckpointHandler) else "custom"
+            )
+        reviewer_attestations_enabled = (
+            has_checkpoints
+            and isinstance(checkpoint_handler, SignedCheckpointHandler)
+            and checkpoint_policy.require_authenticated_checkpoints
+            and checkpoint_policy.trusted_reviewers.get(checkpoint_handler.signing_key.actor_id)
+            == checkpoint_handler.signing_key.public_key_hex
+        )
+        contract_constraints_configured = bool(
+            contract.contested
+            or contract.budgets
+            or contract.checkpoints
+            or any(role.owns or role.allow is not None or role.budget for role in contract.roles)
+        )
+        constraints_configured = contract_constraints_configured or m._mandate_id is not None
+        if app.state.auth_disabled:
+            identity_mode = "development_no_auth"
+        elif principal.agent_id is not None:
+            identity_mode = "token_bound_agent"
+        else:
+            identity_mode = "caller_asserted"
+
+        tools: list[CoverageTool] = []
+        for name in sorted(m.registered_tools()):
+            tool = m.get_tool(name)
+            tools.append(
+                CoverageTool(
+                    name=name,
+                    kind=tool.kind,
+                    declared_mutating=tool.mutating,
+                    handler_behavior_verified=False,
+                    resource_scope_declared=bool(tool.resource_args),
+                    resource_scope_mode=(
+                        "explicit" if tool.resource_args else "legacy_path_fallback_possible"
+                    ),
+                )
+            )
+        known_uncovered = [
+            "Agent actions that do not pass through this gateway's registered tools.",
+            "The gateway cannot prove that its event chain contains every action taken outside its boundary.",
+            "A trusted signing key proves key use, not the physical identity of the person using it.",
+            "The chain has no external anchor to prove that a valid suffix was not removed.",
+        ]
+        if tools:
+            known_uncovered.append(
+                "Tool behavior is not inspected; mutability and resource declarations are operator configuration, not proof of handler effects."
+            )
+        if any(not tool.declared_mutating for tool in tools):
+            known_uncovered.append(
+                "Tools declared non-mutating bypass contract policy checks; a signed task mandate may still restrict them."
+            )
+        if any(tool.resource_scope_mode == "legacy_path_fallback_possible" for tool in tools):
+            known_uncovered.append(
+                "Tools without explicit resource declarations rely on a deprecated path-only fallback; non-path argument names are not inferred."
+            )
+        return CoverageResponse(
+            status="partial",
+            policy={
+                "contract_loaded": True,
+                "contract_arm": contract.arm,
+                "policy_enforcing": m.enforcing,
+                "policy_constraints_configured": constraints_configured,
+                "contract_constraints_configured": contract_constraints_configured,
+                "policy_posture": (
+                    "enforcing_with_constraints"
+                    if m.enforcing and constraints_configured
+                    else "enforcing_permissive"
+                    if m.enforcing
+                    else "observe_only"
+                ),
+                "signed_mandate_enforced": m._mandate_id is not None,
+                "budget_rules_configured": bool(contract.budgets)
+                or any(role.budget for role in contract.roles),
+                "checkpoint_rules_configured": has_checkpoints,
+                "checkpoint_mode": checkpoint_mode,
+                "checkpoint_handler_kind": checkpoint_handler_kind,
+                "authenticated_reviewer_attestations_enabled": reviewer_attestations_enabled,
+                "checkpoint_decisions_enforced": has_checkpoints and m.enforcing,
+                "checkpoint_approvals_can_execute": reviewer_attestations_enabled and m.enforcing,
+                "exclusive_claim_registry_configured": m.claim_registry is not None,
+            },
+            identity={
+                "mode": identity_mode,
+                "agent_id": principal.agent_id,
+                "runtime_instance_id": app.state.runtime_instance_id,
+                "runtime_instance_id_source": (
+                    "operator_configured"
+                    if app.state.runtime_instance_id is not None
+                    else "unknown"
+                ),
+                "human_identity_verified": False,
+            },
+            integration={
+                "registered_tools": [tool.model_dump() for tool in tools],
+                "tool_execution_mediated": bool(tools),
+                "mutating_tools_policy_gated": sum(tool.declared_mutating for tool in tools),
+                "explicitly_resource_scoped_mutating_tools": sum(
+                    tool.declared_mutating and tool.resource_scope_declared for tool in tools
+                ),
+                "chat_upstream_forwarding": app.state.upstream_base_url is not None,
+            },
+            evidence={
+                "events_signed": True,
+                "chain_persisted": m._store is not None,
+                "offline_export_supported": True,
+                "external_anchor_configured": False,
+            },
+            known_uncovered=known_uncovered,
+        )
+
     @app.get("/v1/tools", response_model=ToolListResponse, dependencies=[Depends(auth_dep)])
     async def list_tools() -> ToolListResponse:
         m: CausalMesh = app.state.mesh
@@ -307,11 +462,11 @@ def create_app(
 
         # How the agent was established, recorded on the event so a reader of
         # the chain can tell a credential from a claim (as chat events do).
-        annotations = _identity_fields(principal)
+        annotations = _identity_fields(principal, app.state.runtime_instance_id)
 
         try:
             async with exec_lock:
-                if inspect.iscoroutinefunction(tool.handler):
+                if is_async_callable(tool.handler):
                     result = await m.execute_async(
                         agent_id=body.agent_id,
                         tool=tool_name,
@@ -477,7 +632,7 @@ def create_app(
                     "rule": rule,
                     # How the agent was established, and by which credential,
                     # so a reader of the chain can tell a claim from a credential.
-                    **_identity_fields(principal),
+                    **_identity_fields(principal, app.state.runtime_instance_id),
                 },
             )
             if ingested.accepted:

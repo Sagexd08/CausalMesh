@@ -36,13 +36,21 @@ tool that reaches a network is not held to an endpoint allowlist.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from causalmesh.policy.resource import ResourceKind
 
-__all__ = ["Tool"]
+__all__ = ["Tool", "is_async_callable"]
+
+
+def is_async_callable(handler: Any) -> bool:
+    """Whether calling ``handler`` produces a coroutine the caller must await."""
+    return inspect.iscoroutinefunction(handler) or (
+        callable(handler) and inspect.iscoroutinefunction(handler.__call__)
+    )
 
 
 @dataclass

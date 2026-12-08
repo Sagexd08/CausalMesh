@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import Annotated, Any
@@ -19,8 +20,16 @@ from typing import Annotated, Any
 import typer
 
 from causalmesh.cli._output import Exit, fail, note, out_console, warn
+from causalmesh.gateway.tool import is_async_callable
 
 app = typer.Typer(help="Run an OpenAI-compatible gate-and-record endpoint.", no_args_is_help=False)
+
+
+def _stdin_is_tty() -> bool:
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 @app.callback(invoke_without_command=True)
@@ -30,6 +39,14 @@ def serve_command(
     port: Annotated[int, typer.Option("--port", envvar="CAUSALMESH_PORT")] = 8420,
     root_option: Annotated[Path | None, typer.Option("--root")] = None,
     run_id: Annotated[str, typer.Option("--run-id")] = "serve",
+    runtime_instance_id: Annotated[
+        str | None,
+        typer.Option(
+            "--runtime-instance-id",
+            envvar="CAUSALMESH_RUNTIME_INSTANCE_ID",
+            help="Stable operator-assigned id for this gateway instance; recorded in signed events.",
+        ),
+    ] = None,
     mandate_file: Annotated[
         Path | None,
         typer.Option("--mandate", help="Signed TaskMandate JSON file to enforce for tool actions."),
@@ -37,6 +54,22 @@ def serve_command(
     principal_keys: Annotated[
         Path | None,
         typer.Option("--trusted-principals", help="Public key ring that anchors mandate issuers."),
+    ] = None,
+    checkpoint_prompt: Annotated[
+        bool,
+        typer.Option(
+            "--checkpoint-prompt",
+            help="Ask an authenticated reviewer for matched checkpoint decisions.",
+        ),
+    ] = False,
+    reviewer_id: Annotated[
+        str | None, typer.Option("--reviewer-id", help="Reviewer identity for --checkpoint-prompt.")
+    ] = None,
+    reviewer_key: Annotated[
+        Path | None, typer.Option("--reviewer-key", help="Raw 32-byte reviewer seed file.")
+    ] = None,
+    trusted_reviewers: Annotated[
+        Path | None, typer.Option("--trusted-reviewers", help="Separate public reviewer key ring.")
     ] = None,
     evidence_dir: Annotated[
         Path | None,
@@ -200,6 +233,8 @@ def serve_command(
         raise typer.Exit(Exit.USAGE) from None
 
     from causalmesh.crypto.keyring import KeyRingError, load_key_ring
+    from causalmesh.crypto.keys import KeyPair
+    from causalmesh.policy import SignedCheckpointHandler, TerminalCheckpointHandler
     from causalmesh.policy.contract import Contract, ContractError
     from causalmesh.sdk.config import load_sdk_config
     from causalmesh.sdk.errors import ConfigurationError
@@ -227,6 +262,35 @@ def serve_command(
             hint="Run `causalmesh policy init` to write one, or pass --root.",
         )
         raise typer.Exit(Exit.USAGE)
+
+    if checkpoint_prompt:
+        if not contract.checkpoints:
+            fail("--checkpoint-prompt requires policy.checkpoints rules")
+            raise typer.Exit(Exit.USAGE)
+        if contract.arm != "C3":
+            fail("--checkpoint-prompt requires enforcing C3 policy")
+            raise typer.Exit(Exit.USAGE)
+        if not reviewer_id or reviewer_key is None or trusted_reviewers is None:
+            fail(
+                "--checkpoint-prompt requires --reviewer-id, --reviewer-key and --trusted-reviewers"
+            )
+            raise typer.Exit(Exit.USAGE)
+        if public_keys_dir is None:
+            fail("--checkpoint-prompt requires --public-keys-dir to export reviewer trust roots")
+            raise typer.Exit(Exit.USAGE)
+        if not _stdin_is_tty():
+            fail("--checkpoint-prompt requires an interactive stdin terminal")
+            raise typer.Exit(Exit.USAGE)
+    elif any(value is not None for value in (reviewer_id, reviewer_key, trusted_reviewers)):
+        fail("--reviewer-id, --reviewer-key and --trusted-reviewers require --checkpoint-prompt")
+        raise typer.Exit(Exit.USAGE)
+
+    if checkpoint_prompt and reviewer_key is not None and public_keys_dir is not None:
+        reviewer_seed_path = reviewer_key.resolve()
+        export_path = public_keys_dir.resolve()
+        if reviewer_seed_path == export_path or reviewer_seed_path.is_relative_to(export_path):
+            fail("--reviewer-key must be outside --public-keys-dir")
+            raise typer.Exit(Exit.USAGE)
 
     # An empty token (`--api-token "$UNSET_VAR"`) is no token: passing it on
     # would leave the server with no valid tokens and authentication off.
@@ -371,6 +435,8 @@ def serve_command(
             raise typer.Exit(Exit.USAGE)
     mandate = None
     trusted_principals = None
+    checkpoint_handler = None
+    trusted_reviewer_keys = None
     try:
         if principal_keys is not None:
             trusted_principals = load_key_ring(principal_keys).keys
@@ -379,6 +445,29 @@ def serve_command(
             if not isinstance(raw_mandate, dict):
                 raise ValueError("mandate JSON must be an object")
             mandate = TaskMandate.from_dict(raw_mandate)
+        if checkpoint_prompt:
+            assert reviewer_key is not None and reviewer_id is not None
+            if not reviewer_key.is_file() or reviewer_key.stat().st_size != 32:
+                raise ValueError("--reviewer-key must be a raw 32-byte seed file")
+            if trusted_reviewers is None or not trusted_reviewers.exists():
+                raise ValueError("--trusted-reviewers must name a separate public key ring")
+            private_path = reviewer_key.resolve()
+            trust_path = trusted_reviewers.resolve()
+            if private_path == trust_path or (
+                trust_path.is_dir() and private_path.is_relative_to(trust_path)
+            ):
+                raise ValueError("reviewer private seed and public trust ring must be separate")
+            signing_key = KeyPair.from_seed_file(reviewer_key, actor_id=reviewer_id)
+            trusted_reviewer_keys = load_key_ring(trusted_reviewers).keys
+            trusted_reviewer_key = trusted_reviewer_keys.get(reviewer_id)
+            if (
+                trusted_reviewer_key is None
+                or trusted_reviewer_key.lower() != signing_key.public_key_hex.lower()
+            ):
+                raise ValueError("reviewer seed does not match the --trusted-reviewers trust root")
+            checkpoint_handler = SignedCheckpointHandler(
+                TerminalCheckpointHandler(require_tty=True), signing_key
+            )
     except (OSError, ValueError, KeyRingError) as exc:
         fail(f"cannot load mandate/trust input: {exc}")
         raise typer.Exit(Exit.USAGE) from None
@@ -391,6 +480,8 @@ def serve_command(
             task_id=mandate.task_id if mandate else "sdk-task",
             mandate=mandate,
             trusted_principals=trusted_principals,
+            trusted_reviewers=trusted_reviewer_keys,
+            checkpoint_handler=checkpoint_handler,
             persist_to=evidence_dir,
         )
         if public_keys_dir is not None:
@@ -410,6 +501,14 @@ def serve_command(
             mesh.close()
             fail(str(exc), hint="See `causalmesh serve --help` for the --tools forms.")
             raise typer.Exit(Exit.USAGE) from None
+    if checkpoint_prompt and any(
+        is_async_callable(mesh.get_tool(name).handler) for name in mesh.registered_tools()
+    ):
+        mesh.close()
+        fail(
+            "--checkpoint-prompt cannot be used with async registered tools; terminal decisions would block the event loop"
+        )
+        raise typer.Exit(Exit.USAGE)
 
     # A token that was given is always enforced, `--dev` or not: `--dev` only
     # permits running without one, it does not switch a supplied one off.
@@ -422,6 +521,7 @@ def serve_command(
             credentials=expiring or None,
             tokens_file=tokens_file,
             auth_disabled=not authenticated,
+            runtime_instance_id=runtime_instance_id,
             upstream_base_url=upstream,
             upstream_api_key=upstream_api_key,
             max_body_bytes=max_body_bytes,

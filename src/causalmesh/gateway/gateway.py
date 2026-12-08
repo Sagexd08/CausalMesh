@@ -50,7 +50,7 @@ from causalmesh.relay import Relay
 from .clock import DEFAULT_CLOCK_BASE_US, DEFAULT_CLOCK_TICK_US, LogicalClock
 from .resolver import ResourceResolver
 from .result import GatewayResult
-from .tool import Tool
+from .tool import Tool, is_async_callable
 
 __all__ = ["ToolGateway"]
 
@@ -245,9 +245,7 @@ class ToolGateway:
             reservations=[],
         )
 
-        import inspect
-
-        if inspect.iscoroutinefunction(tool.handler):
+        if is_async_callable(tool.handler):
             raise TypeError(
                 f"Tool {tool_name!r} has an asynchronous handler. "
                 f"Use execute_async() instead of execute()."
@@ -365,11 +363,9 @@ class ToolGateway:
         decision_id = self.reserve_event_id(agent_id)
         aware_call.decision_id = decision_id
 
-        import inspect
-
         async def async_executor(c: ToolCall) -> Any:
             # Optionally support synchronous handlers in execute_async
-            if inspect.iscoroutinefunction(tool_obj.handler):
+            if is_async_callable(tool_obj.handler):
                 return await tool_obj.handler(**c.arguments)
             else:
                 return tool_obj.handler(**c.arguments)

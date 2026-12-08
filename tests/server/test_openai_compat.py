@@ -245,7 +245,10 @@ def _free_port() -> int:
 @pytest.mark.failure
 def test_an_unreachable_upstream_is_502_and_the_call_is_still_recorded(mesh):
     app = create_app(
-        mesh=mesh, upstream_base_url=f"http://127.0.0.1:{_free_port()}", auth_disabled=True
+        mesh=mesh,
+        upstream_base_url=f"http://127.0.0.1:{_free_port()}",
+        auth_disabled=True,
+        runtime_instance_id="chat-gateway-1",
     )
     response = TestClient(app, raise_server_exceptions=False).post(
         "/v1/chat/completions", json={"model": "m", "causalmesh_agent": "test-agent"}
@@ -254,6 +257,7 @@ def test_an_unreachable_upstream_is_502_and_the_call_is_still_recorded(mesh):
     assert response.json()["error"]["type"] == "causalmesh_upstream_error"
     # Allowed and attempted, so the evidence exists even though no reply did.
     assert len(mesh.audit_events()) == 1
+    assert mesh.audit_events()[0]["event"]["payload"]["runtime_instance_id"] == "chat-gateway-1"
 
 
 @pytest.mark.parametrize("raw_body", [b"<html>not json</html>", b"[1, 2]", b'"text"'])

@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
+from causalmesh import Tool
 from causalmesh.crypto.keys import PublicKeyRing
 from causalmesh.server import create_app
 from causalmesh.verifier import verify_chain
@@ -106,3 +107,45 @@ def test_annotations_never_override_what_the_gateway_records(mesh):
     payload = _last_payload(mesh)
     assert payload["outcome"] == "executed"
     assert payload["identity_source"] == "asserted"
+
+
+def test_configured_runtime_instance_is_recorded_in_the_signed_event(mesh):
+    app = create_app(
+        mesh=mesh,
+        agent_tokens={"test-agent": BOUND},
+        runtime_instance_id="build-agent-7",
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    assert _execute(client, "allowed/runtime", token=BOUND).status_code == 200
+    payload = _last_payload(mesh)
+    assert payload["runtime_instance_id"] == "build-agent-7"
+    assert verify_chain(
+        mesh.audit_events(), PublicKeyRing.from_keypairs(mesh._relay._keypairs)
+    ).valid
+
+
+def test_async_callable_object_is_awaited_by_the_gateway(mesh):
+    class AsyncWriter:
+        async def __call__(self, path: str) -> str:
+            return f"async-object:{path}"
+
+    mesh.register_tool(
+        Tool(
+            name="async_callable_write",
+            handler=AsyncWriter(),
+            kind="filesystem",
+            mutating=True,
+            resource_args=["path"],
+        )
+    )
+    client = TestClient(create_app(mesh=mesh, api_tokens={SHARED}), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/tools/async_callable_write/execute",
+        json={"agent_id": "test-agent", "arguments": {"path": "allowed/object"}},
+        headers={"Authorization": f"Bearer {SHARED}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["value"] == "async-object:allowed/object"
