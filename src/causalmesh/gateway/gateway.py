@@ -29,12 +29,13 @@ event-emission logic by delegating to the relay directly.
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
 from causalmesh.events.schema import EventIdentity, EventType, utc_now_micros
 from causalmesh.hooks.lifecycle import (
+    GateDecision,
     LifecycleBoundary,
     ToolCall,
     ToolOutcome,
@@ -97,6 +98,9 @@ class ToolGateway:
         ledger: Ledger | None = None,
         clock_base_us: int = DEFAULT_CLOCK_BASE_US,
         clock_tick_us: int = DEFAULT_CLOCK_TICK_US,
+        mandate: Any | None = None,
+        mandate_path_key: Callable[[str], str] | None = None,
+        policy_version: str | None = None,
     ) -> None:
         self._ledger = ledger
         self.clock = LogicalClock(base_us=clock_base_us, tick_us=clock_tick_us)
@@ -106,6 +110,9 @@ class ToolGateway:
         self._agent_id = agent_id
         self._identity_factory = identity_factory
         self._gate = gate
+        self._mandate = mandate
+        self._mandate_path_key = mandate_path_key
+        self._policy_version = policy_version
         self._tools: dict[str, Tool] = {}
         self._event_counter = 0
         self._event_counter_lock = threading.Lock()
@@ -251,7 +258,7 @@ class ToolGateway:
 
         checks_before = len(self._gate.verdicts) if self._gate is not None else 0
         try:
-            internal_result = self._boundary.invoke(aware_call, executor, now_us=ts)
+            internal_result = self._invoke(aware_call, executor, resources, now_us=ts)
             shadow = self._shadow_refusal(checks_before)
 
             event_id, audit_error = self._emit_event(
@@ -363,8 +370,15 @@ class ToolGateway:
 
         checks_before = len(self._gate.verdicts) if self._gate is not None else 0
         try:
-            internal_result = await self._boundary.invoke_async(
-                aware_call, async_executor, now_us=ts
+            refusal = self._mandate_refusal(tool, paths, resources, ts)
+            internal_result = (
+                InternalToolResult(
+                    call=aware_call,
+                    outcome=ToolOutcome.DENIED,
+                    decision=refusal,
+                )
+                if refusal is not None
+                else await self._boundary.invoke_async(aware_call, async_executor, now_us=ts)
             )
             shadow = self._shadow_refusal(checks_before)
 
@@ -456,6 +470,37 @@ class ToolGateway:
         self._release_holds(pending)
         return audit_error
 
+    def _mandate_refusal(
+        self,
+        tool: str,
+        paths: tuple[str, ...],
+        resources: tuple[Resource, ...],
+        now_us: int,
+    ) -> GateDecision | None:
+        return (
+            self._mandate.refusal(
+                tool=tool,
+                resources=(*resources, *(Resource.path(path) for path in paths)),
+                now_us=now_us,
+                path_key=self._mandate_path_key,
+            )
+            if self._mandate is not None
+            else None
+        )
+
+    def _invoke(
+        self,
+        call: ToolCall,
+        executor: Callable[[ToolCall], Any],
+        resources: tuple[Resource, ...],
+        *,
+        now_us: int,
+    ) -> InternalToolResult:
+        refusal = self._mandate_refusal(call.tool, call.paths, resources, now_us)
+        if refusal is not None:
+            return InternalToolResult(call=call, outcome=ToolOutcome.DENIED, decision=refusal)
+        return self._boundary.invoke(call, executor, now_us=now_us)
+
     def _release_holds(self, holds: list[Reservation]) -> None:
         """Give back every reservation in `holds`, and empty it. Never raises."""
         if self._ledger is not None:
@@ -533,6 +578,8 @@ class ToolGateway:
         if result.outcome == ToolOutcome.EXECUTED:
             event_type = _MUTATING_EVENT_TYPE if mutating else _READ_EVENT_TYPE
             payload: dict[str, Any] = {
+                "decision_id": event_id,
+                "decision": _decision_payload(result),
                 "tool": result.call.tool,
                 "outcome": "executed",
             }
@@ -545,6 +592,8 @@ class ToolGateway:
         else:
             event_type = _FAILURE_EVENT_TYPE
             payload = {
+                "decision_id": event_id,
+                "decision": _decision_payload(result),
                 "tool": result.call.tool,
                 "outcome": str(result.outcome),
                 "reason": (
@@ -560,6 +609,15 @@ class ToolGateway:
                     payload["rule"] = result.decision.rule
             if resources:
                 payload["resources"] = [resource.to_dict() for resource in resources]
+
+        if self._mandate is not None:
+            payload["mandate"] = self._mandate.to_dict()
+        if self._policy_version is not None:
+            payload["policy_version"] = self._policy_version
+        if result.decision is not None:
+            checkpoint_decisions = result.decision.detail.get("checkpoint_decisions")
+            if checkpoint_decisions:
+                payload["checkpoint_decisions"] = checkpoint_decisions
 
         for key, value in (annotations or {}).items():
             payload.setdefault(key, value)
@@ -583,6 +641,17 @@ class ToolGateway:
             # the result instead of raised, so it cannot mask the outcome.
             return None, ingested.reason or "the relay refused the event"
         return event_id, None
+
+
+def _decision_payload(result: InternalToolResult) -> dict[str, Any]:
+    decision = result.decision
+    return {
+        "allowed": decision.allowed
+        if decision is not None
+        else result.outcome != ToolOutcome.DENIED,
+        "reason": decision.reason if decision is not None else "",
+        "rule": decision.rule if decision is not None else "",
+    }
 
 
 class _MutatingAwareCall:

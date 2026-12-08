@@ -113,6 +113,7 @@ class ContractGate:
         # `ToolCall`) is checked only, as before.
         holds: list[Reservation] | None = getattr(call, "reservations", None)
         taken: list[Reservation] | None = [] if holds is not None else None
+        checkpoint_decisions: list[dict[str, Any]] = []
 
         for label, declared in named:
             try:
@@ -126,11 +127,22 @@ class ContractGate:
                     reason=f"{label!r} is not a usable resource: {exc}",
                     blocked_path=label,
                     rule="malformed",
+                    detail={"checkpoint_decisions": checkpoint_decisions}
+                    if checkpoint_decisions
+                    else {},
                 )
             verdict = self.policy.check(
                 agent_id=call.agent_id, resource=resource, now_us=now_us, holds=taken
             )
             self.verdicts.append(verdict)
+            checkpoint_decision = verdict.detail.get("checkpoint_decision")
+            if isinstance(checkpoint_decision, dict):
+                checkpoint_decisions.append(
+                    {
+                        **checkpoint_decision,
+                        "enforced": not verdict.detail.get("would_refuse", False),
+                    }
+                )
             if not verdict.refused:
                 continue
 
@@ -157,11 +169,18 @@ class ContractGate:
                 holder_agent=verdict.holder,
                 blocked_path=label,
                 rule=verdict.rule,
+                detail={"checkpoint_decisions": checkpoint_decisions}
+                if checkpoint_decisions
+                else {},
             )
 
         if holds is not None and taken:
             holds.extend(taken)
-        return GateDecision(allowed=True, reason="the contract permits this call")
+        return GateDecision(
+            allowed=True,
+            reason="the contract permits this call",
+            detail={"checkpoint_decisions": checkpoint_decisions} if checkpoint_decisions else {},
+        )
 
     def _give_back(self, taken: list[Reservation] | None) -> None:
         if taken:

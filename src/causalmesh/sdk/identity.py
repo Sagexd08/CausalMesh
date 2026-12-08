@@ -20,7 +20,9 @@ _SDK_EXPERIMENT_ID = "sdk-run"
 _SDK_TASK_ID = "sdk-task"
 
 
-def make_identity(agent_id: str, *, contract: Contract, run_id: str) -> EventIdentity:
+def make_identity(
+    agent_id: str, *, contract: Contract, run_id: str, task_id: str = _SDK_TASK_ID
+) -> EventIdentity:
     """Build an ``EventIdentity`` for one SDK-managed agent.
 
     ``experiment_id`` and ``task_id`` use stable SDK defaults so the
@@ -29,7 +31,7 @@ def make_identity(agent_id: str, *, contract: Contract, run_id: str) -> EventIde
     """
     return EventIdentity(
         experiment_id=_SDK_EXPERIMENT_ID,
-        task_id=_SDK_TASK_ID,
+        task_id=task_id,
         run_id=run_id,
         agent_id=agent_id,
         arm=contract.arm,

@@ -4,10 +4,9 @@ Before, the SDK installed no checkpoint handler, so every matched
 ``policy.checkpoints`` rule was refused by the gate's default and a person had
 no way in. ``CausalMesh(checkpoint_handler=...)`` forwards one to the gate.
 
-What the chain records is pinned as it is, not as it might be: a refused
-checkpoint is a FAILURE event whose payload names the rule, and an approved
-one leaves no record of its own (the call's WRITE event is all there is).
-``docs/backlog.md`` ("SDK claims and a human checkpoint handler") lists that as a gap.
+Checkpoint outcomes are included in the signed action event, so an approval
+cannot disappear from an exported run. The record identifies the configured
+handler's answer; it does not authenticate who supplied that answer.
 """
 
 from __future__ import annotations
@@ -73,12 +72,32 @@ class TestDefaultStillRefuses:
 
 class TestAHandlerIsForwardedToTheGate:
     def test_a_scripted_approval_lets_the_call_run(self, tmp_path: Path) -> None:
-        result = _write(_mesh(tmp_path, checkpoint_handler=ScriptedHandler([True])))
+        order: list[str] = []
+
+        class Approve:
+            def decide(self, **_: Any) -> tuple[bool, str]:
+                order.append("review")
+                return True, "approved by scripted reviewer"
+
+        mesh = _mesh(tmp_path, checkpoint_handler=Approve())
+        mesh.register_tool(
+            Tool(
+                name="write_file", handler=lambda path: order.append("tool"), resource_args=["path"]
+            )
+        )
+        result = _write(mesh)
         assert result.executed
+        assert order == ["review", "tool"]
 
     def test_a_scripted_refusal_denies_it(self, tmp_path: Path) -> None:
-        result = _write(_mesh(tmp_path, checkpoint_handler=ScriptedHandler([False])))
+        calls: list[bool] = []
+        mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([False]))
+        mesh.register_tool(
+            Tool(name="write_file", handler=lambda path: calls.append(True), resource_args=["path"])
+        )
+        result = _write(mesh)
         assert result.denied and result.rule == "checkpoint"
+        assert calls == []
 
     def test_the_constructor_accepts_it_as_well_as_from_config(self, tmp_path: Path) -> None:
         from causalmesh.policy import Contract
@@ -141,19 +160,48 @@ class TestTerminalHandlerThroughTheSdk:
 
 
 class TestWhatTheChainRecords:
-    def test_a_refused_checkpoint_is_a_failure_event_naming_the_rule(self, tmp_path: Path) -> None:
+    def test_a_refused_checkpoint_is_signed_with_the_action_event(self, tmp_path: Path) -> None:
         mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([False]))
         _write(mesh)
         event = mesh.audit_events()[-1]["event"]
         assert event["event_type"] == "FAILURE"
         assert event["payload"]["rule"] == "checkpoint"
+        decision = event["payload"]["checkpoint_decisions"][0]
+        assert decision["approved"] is False
+        assert decision["enforced"] is True
+        assert decision["resource"]["identity"] == "path:src/a.py"
 
-    def test_an_approved_checkpoint_leaves_no_record_of_its_own(self, tmp_path: Path) -> None:
-        """Pinned as a known gap, not as a design: see the fragment."""
+    def test_an_earlier_approval_is_kept_if_a_later_path_is_malformed(self, tmp_path: Path) -> None:
+        mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([True]))
+        result = mesh.execute(
+            tool="write_file",
+            arguments={"path": "src/a.py"},
+            paths=("src/a.py", ""),
+            now_us=NOW,
+        )
+        assert result.denied and result.rule == "malformed"
+        decision = mesh.audit_events()[-1]["event"]["payload"]["checkpoint_decisions"][0]
+        assert decision["approved"] is True
+        assert decision["resource"]["identity"] == "path:src/a.py"
+
+    def test_an_approved_checkpoint_is_signed_and_offline_verifiable(self, tmp_path: Path) -> None:
         mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([True]))
         _write(mesh)
-        types = [record["event"]["event_type"] for record in mesh.audit_events()]
-        assert types == ["WRITE"]
+        event = mesh.audit_events()[-1]["event"]
+        decision = event["payload"]["checkpoint_decisions"][0]
+        assert event["event_type"] == "WRITE"
+        assert decision["approved"] is True
+        assert decision["enforced"] is True
+        assert decision["resource"]["identity"] == "path:src/a.py"
+
+        out = tmp_path / "approved-export"
+        mesh.export(out)
+        from typer.testing import CliRunner
+
+        from causalmesh.cli.main import app
+
+        verified = CliRunner().invoke(app, ["verify", "--run", str(out), "--json"])
+        assert verified.exit_code == 0, verified.stdout
 
     def test_the_reason_recorded_is_free_of_clock_and_host(self, tmp_path: Path) -> None:
         """Two sessions given the same answers sign the same payloads."""
@@ -180,6 +228,9 @@ class TestAnUnenforcedArm:
         assert result.executed
         assert result.would_refuse
         assert result.shadow_rule == "checkpoint"
+        decision = mesh.audit_events()[-1]["event"]["payload"]["checkpoint_decisions"][0]
+        assert decision["approved"] is False
+        assert decision["enforced"] is False
         assert "src/a.py" in out.getvalue()
 
 

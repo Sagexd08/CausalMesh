@@ -3,12 +3,13 @@
   "version": "0.0.28",
   "private": true,
   "scripts": {
-    "build": "next build",
+    "build": "next build --webpack",
     "dev": "next dev",
     "start": "next start",
     "types:check": "next typegen && tsc --noEmit"
   },
   "dependencies": {
+    "@swc/helpers": "0.5.23",
     "cn": "^0.2.6",
     "fumadocs-core": "16.15.10",
     "fumadocs-mdx": "15.4.0",
@@ -35,5 +36,10 @@
     "@typescript/typescript-linux-x64": "7.0.2",
     "@yuku-analyzer/binding-linux-x64-gnu": "0.9.5",
     "lightningcss-linux-x64-gnu": "1.32.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "mdast-util-to-markdown": "2.1.2"
+    }
   }
 }

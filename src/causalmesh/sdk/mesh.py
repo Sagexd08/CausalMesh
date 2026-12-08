@@ -49,7 +49,9 @@ Architecture::
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -62,6 +64,7 @@ from causalmesh.crypto.keys import (
     SignatureError,
     load_identity_keys,
 )
+from causalmesh.events.canonical import canonical_json
 from causalmesh.events.schema import EventIdentity, utc_now_micros
 from causalmesh.hooks.lifecycle import LifecycleBoundary
 from causalmesh.hooks.policy_gate import ContractGate
@@ -92,6 +95,7 @@ from .evidence import (
     write_public_keys,
 )
 from .identity import make_identity
+from .mandate import TaskMandate
 
 __all__ = ["CausalMesh"]
 
@@ -103,6 +107,7 @@ _DEFAULT_RUN_ID = "sdk"
 _CHAIN_FILE = "chain.jsonl"
 _KEYRING_FILE = "keyring.json"
 _RUN_FILE = "run.json"
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
 class CausalMesh:
@@ -130,6 +135,10 @@ class CausalMesh:
     Args:
         agent_id:   Default agent id used when ``execute()`` is called
                     without an explicit ``agent_id``.
+        task_id:    Stable task identifier signed into each event.
+        principal_id, mandate_id:
+                    Caller-asserted authority references signed into each
+                    event; this SDK does not authenticate or enforce them.
         contract:   A pre-loaded ``Contract`` object.  Use
                     ``CausalMesh.from_config()`` to load from a file.
         run_id:     Identifier for this session's evidence chain.  It is
@@ -187,6 +196,10 @@ class CausalMesh:
         agent_id: str = "sdk-agent",
         contract: Contract,
         run_id: str | None = None,
+        task_id: str = "sdk-task",
+        principal_id: str | None = None,
+        mandate_id: str | None = None,
+        mandate: TaskMandate | None = None,
         seed: bytes | None = None,
         agents: Iterable[str] = (),
         ledger: Ledger | None = None,
@@ -205,11 +218,35 @@ class CausalMesh:
                 "persist_to writes chain.jsonl and keyring.json into a directory; "
                 "evidence_path writes a resumable single-writer JSONL file."
             )
+        for field, value in (
+            ("task_id", task_id),
+            ("principal_id", principal_id),
+            ("mandate_id", mandate_id),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not _IDENTIFIER.fullmatch(value)
+            ):
+                raise ConfigurationError(f"{field} must be a valid identifier, got {value!r}")
+        if mandate is not None and mandate_id not in (None, mandate.mandate_id):
+            raise ConfigurationError("mandate_id must match mandate.mandate_id")
+        if mandate is not None and (task_id == "sdk-task" or principal_id is None):
+            raise ConfigurationError(
+                "an enforced task mandate requires explicit task_id and principal_id"
+            )
+        mandate_id = mandate.mandate_id if mandate is not None else mandate_id
         self._agent_id = agent_id
         self._claims = claims
         self._claim_sequence = 0
         self._contract = contract
+        policy_data = contract.to_dict()
+        policy_data.pop("identity_keys_dir", None)
+        self._policy_version = (
+            "sha256:" + hashlib.sha256(canonical_json(policy_data).encode("utf-8")).hexdigest()
+        )
         self._run_id = run_id or _DEFAULT_RUN_ID
+        self._task_id = task_id
+        self._principal_id = principal_id
+        self._mandate_id = mandate_id
         self._sdk_config = _sdk_config
         self._closed = False
         self._close_lock = threading.Lock()
@@ -248,7 +285,7 @@ class CausalMesh:
             _write_json(Path(persist_to) / _KEYRING_FILE, self._relay.key_ring().to_dict())
 
         def _identity_factory(aid: str) -> EventIdentity:
-            return make_identity(aid, contract=contract, run_id=self._run_id)
+            return make_identity(aid, contract=contract, run_id=self._run_id, task_id=task_id)
 
         self._gateway = ToolGateway(
             boundary=self._boundary,
@@ -259,6 +296,9 @@ class CausalMesh:
             ledger=ledger,
             clock_base_us=clock_base_us,
             clock_tick_us=clock_tick_us,
+            mandate=mandate,
+            mandate_path_key=contract._path_key,
+            policy_version=self._policy_version,
         )
         if resumed:
             self._gateway.resume_event_counter(last_event_counter(self._relay.records()))
@@ -273,6 +313,10 @@ class CausalMesh:
         path: str | Path,
         *,
         run_id: str | None = None,
+        task_id: str = "sdk-task",
+        principal_id: str | None = None,
+        mandate_id: str | None = None,
+        mandate: TaskMandate | None = None,
         seed: bytes | None = None,
         agents: Iterable[str] = (),
         ledger: Ledger | None = None,
@@ -286,7 +330,8 @@ class CausalMesh:
     ) -> CausalMesh:
         """Build a ``CausalMesh`` from a ``causalmesh.yaml`` file.
 
-        ``run_id``, ``seed``, ``agents``, ``ledger``, ``claims``,
+        ``run_id``, ``task_id``, ``principal_id``, ``mandate_id``, ``seed``,
+        ``agents``, ``ledger``, ``claims``,
         ``checkpoint_handler``, the clock arguments, ``persist_to``,
         ``evidence_path`` and ``recover_evidence`` are passed through to the constructor; see the class docstring.
 
@@ -308,6 +353,10 @@ class CausalMesh:
                 agent_id=agent_id,
                 contract=contract,
                 run_id=run_id,
+                task_id=task_id,
+                principal_id=principal_id,
+                mandate_id=mandate_id,
+                mandate=mandate,
                 seed=seed,
                 agents=agents,
                 ledger=ledger,
@@ -387,13 +436,18 @@ class CausalMesh:
         """
         aid = agent_id or self._agent_id
         self._require_evidence_writable()
+        event_annotations = dict(annotations or {})
+        if self._principal_id is not None:
+            event_annotations["principal_id"] = self._principal_id
+        if self._mandate_id is not None:
+            event_annotations["mandate_id"] = self._mandate_id
         return self._gateway.execute(
             aid,
             tool,
             arguments,
             paths=paths,
             now_us=now_us,
-            annotations=annotations,
+            annotations=event_annotations,
         )
 
     async def execute_async(
@@ -412,13 +466,18 @@ class CausalMesh:
         """
         aid = agent_id or self._agent_id
         self._require_evidence_writable()
+        event_annotations = dict(annotations or {})
+        if self._principal_id is not None:
+            event_annotations["principal_id"] = self._principal_id
+        if self._mandate_id is not None:
+            event_annotations["mandate_id"] = self._mandate_id
         return await self._gateway.execute_async(
             agent_id=aid,
             tool=tool,
             arguments=arguments,
             paths=paths,
             now_us=now_us,
-            annotations=annotations,
+            annotations=event_annotations,
         )
 
     # ------------------------------------------------------------------ #

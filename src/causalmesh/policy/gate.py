@@ -179,14 +179,17 @@ class Gate:
             handler=self.checkpoint_handler,
             now_us=now_us,
         )
-        if decision is None or decision.approved:
+        if decision is None:
             return None
         return Verdict(
-            allowed=False,
+            allowed=decision.approved,
             resource=resource,
             reason=decision.reason,
             rule="checkpoint",
-            detail={"checkpoint": decision.checkpoint.to_dict()},
+            detail={
+                "checkpoint": decision.checkpoint.to_dict(),
+                "checkpoint_decision": decision.to_dict(),
+            },
         )
 
     def _evaluate(

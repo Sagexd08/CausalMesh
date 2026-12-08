@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from causalmesh import CausalMesh, Tool
+from causalmesh import CausalMesh, TaskMandate, Tool
 from causalmesh.cli.main import app as cli_app
 from causalmesh.sdk.errors import ConfigurationError
 
@@ -85,6 +85,178 @@ def _write_run(directory: Path, artifact: dict[str, Any]) -> None:
 
 
 class TestCleanExport:
+    def test_task_mandate_allows_in_scope_action(self, tmp_path: Path) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-44",
+            principal_id="sohom",
+            mandate=TaskMandate(
+                mandate_id="mandate-allowed",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+                principal_id="sohom",
+                task_id="review-pr-44",
+            ),
+        )
+        mesh.register_tool(
+            Tool(name="write_file", handler=lambda path: path, resource_args=["path"])
+        )
+        result = mesh.execute(
+            tool="write_file", arguments={"path": "src/module.py"}, now_us=1_000_000
+        )
+        assert result.allowed, result.describe()
+        assert result.executed
+
+    def test_task_mandate_denies_out_of_scope_action_and_records_scope(
+        self, tmp_path: Path
+    ) -> None:
+        handler_calls: list[bool] = []
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-43",
+            principal_id="sohom",
+            mandate=TaskMandate(
+                mandate_id="mandate-43",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+                principal_id="sohom",
+                task_id="review-pr-43",
+            ),
+        )
+        mesh.register_tool(
+            Tool(
+                name="write_file",
+                handler=lambda path, content="": handler_calls.append(True),
+                resource_args=["path"],
+            )
+        )
+        result = mesh.execute(
+            tool="write_file", arguments={"path": "production/x.sql"}, now_us=1_000_000
+        )
+        assert result.denied
+        assert result.rule == "mandate_resource"
+        assert not handler_calls
+
+        out = tmp_path / "mandate-export"
+        mesh.export(out)
+        event = _run(out)["chain"][0]["event"]
+        assert event["payload"]["mandate"]["mandate_id"] == "mandate-43"
+        assert event["payload"]["mandate"]["allowed_paths"] == ["src/"]
+        assert event["payload"]["rule"] == "mandate_resource"
+        assert event["payload"]["decision"]["allowed"] is False
+        assert event["payload"]["decision"]["reason"]
+        assert event["payload"]["policy_version"].startswith("sha256:")
+        assert _verify(out)[0] == 0
+
+    def test_task_mandate_expiry_applies_to_read_only_tools(self, tmp_path: Path) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-45",
+            principal_id="sohom",
+            mandate=TaskMandate(
+                mandate_id="mandate-expired",
+                allowed_tools=frozenset({"read_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=1_000_000,
+                principal_id="sohom",
+                task_id="review-pr-45",
+            ),
+        )
+        called: list[bool] = []
+        mesh.register_tool(
+            Tool(
+                name="read_file",
+                handler=lambda path: called.append(True),
+                mutating=False,
+                resource_args=["path"],
+            )
+        )
+        result = mesh.execute(tool="read_file", arguments={"path": "src/a.py"}, now_us=1_000_000)
+        assert result.denied
+        assert result.rule == "mandate_expired"
+        assert not called
+
+    @pytest.mark.asyncio
+    async def test_task_mandate_denies_out_of_scope_async_action(self, tmp_path: Path) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-46",
+            principal_id="sohom",
+            mandate=TaskMandate(
+                mandate_id="mandate-async",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+                principal_id="sohom",
+                task_id="review-pr-46",
+            ),
+        )
+        called: list[bool] = []
+
+        async def write_file(path: str, content: str = "") -> None:
+            called.append(True)
+
+        mesh.register_tool(Tool(name="write_file", handler=write_file, resource_args=["path"]))
+        result = await mesh.execute_async(
+            tool="write_file", arguments={"path": "production/a.sql"}, now_us=1_000_000
+        )
+        assert result.denied
+        assert result.rule == "mandate_resource"
+        assert not called
+
+    def test_task_authority_context_is_signed_and_offline_verifiable(self, tmp_path: Path) -> None:
+        handler_calls: list[bool] = []
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-42",
+            principal_id="sohom",
+            mandate_id="mandate-42",
+        )
+        mesh.register_tool(
+            Tool(
+                name="write_file",
+                handler=lambda path, content="": handler_calls.append(True),
+                resource_args=["path"],
+            )
+        )
+        result = mesh.execute(
+            tool="write_file",
+            arguments={"path": "production/x.sql"},
+            annotations={"principal_id": "spoofed", "mandate_id": "spoofed"},
+        )
+        assert result.denied
+        assert not handler_calls
+        out = tmp_path / "context-export"
+        mesh.export(out)
+
+        event = _run(out)["chain"][0]["event"]
+        assert event["identity"]["task_id"] == "review-pr-42"
+        assert event["payload"]["principal_id"] == "sohom"
+        assert event["payload"]["mandate_id"] == "mandate-42"
+        assert event["payload"]["decision_id"] == event["event_id"]
+        assert event["payload"]["decision"]["allowed"] is False
+        assert event["payload"]["policy_version"].startswith("sha256:")
+        code, report = _verify(out)
+        assert code == 0, report
+
+    def test_invalid_task_authority_identifiers_are_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigurationError, match="principal_id"):
+            _session(tmp_path, principal_id="not an identifier")
+
+    def test_enforced_mandate_requires_task_and_principal_context(self, tmp_path: Path) -> None:
+        mandate = TaskMandate(
+            mandate_id="mandate-context",
+            allowed_tools=frozenset({"write_file"}),
+            allowed_paths=("src/",),
+            expires_at_us=3_000_000,
+            principal_id="sohom",
+            task_id="review-pr-47",
+        )
+        with pytest.raises(ConfigurationError, match="explicit task_id and principal_id"):
+            _session(tmp_path, mandate=mandate)
+
     def test_a_clean_export_verifies_through_the_real_verifier(self, tmp_path: Path) -> None:
         mesh = _session(tmp_path)
         _calls(mesh)

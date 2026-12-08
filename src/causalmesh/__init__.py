@@ -22,7 +22,7 @@ from typing import Any
 
 __version__ = "0.1.0"
 
-__all__ = ["CausalMesh", "Tool", "__version__"]
+__all__ = ["CausalMesh", "TaskMandate", "Tool", "__version__"]
 
 
 def __getattr__(name: str) -> Any:
@@ -34,4 +34,8 @@ def __getattr__(name: str) -> Any:
         from causalmesh.gateway.tool import Tool
 
         return Tool
+    if name == "TaskMandate":
+        from causalmesh.sdk.mandate import TaskMandate
+
+        return TaskMandate
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -22,6 +22,7 @@ from .errors import (
     UnknownAgentError,
 )
 from .evidence import load_evidence
+from .mandate import TaskMandate
 from .mesh import CausalMesh
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "EvidenceUnavailableError",
     "PolicyError",
     "SDKConfig",
+    "TaskMandate",
     "ToolExecutionError",
     "ToolNotFoundError",
     "UnknownAgentError",
