@@ -33,6 +33,7 @@ boundary, so a refusal here is a blocked write rather than a question.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +72,9 @@ class ContractGate:
         enforcing: bool = True,
         ledger: object | None = None,
         checkpoint_handler: CheckpointHandler | None = None,
+        trusted_reviewers: Mapping[str, str] | None = None,
+        checkpoint_context: Mapping[str, Any] | None = None,
+        require_authenticated_checkpoints: bool = False,
         require_ledger: bool = False,
     ) -> ContractGate:
         """Assemble a gate from a contract, and a registry when there is one.
@@ -86,6 +90,9 @@ class ContractGate:
             registry=registry,
             enforcing=enforcing,
             checkpoint_handler=checkpoint_handler,
+            trusted_reviewers=trusted_reviewers,
+            checkpoint_context=checkpoint_context,
+            require_authenticated_checkpoints=require_authenticated_checkpoints,
             require_ledger=require_ledger,
         )
         if ledger is not None:
@@ -132,7 +139,12 @@ class ContractGate:
                     else {},
                 )
             verdict = self.policy.check(
-                agent_id=call.agent_id, resource=resource, now_us=now_us, holds=taken
+                agent_id=call.agent_id,
+                resource=resource,
+                now_us=now_us,
+                holds=taken,
+                tool=call.tool,
+                decision_id=getattr(call, "decision_id", ""),
             )
             self.verdicts.append(verdict)
             checkpoint_decision = verdict.detail.get("checkpoint_decision")

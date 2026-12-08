@@ -34,12 +34,14 @@ check releases what that check took, so a refused call holds nothing.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from causalmesh.crypto.attestation import CHECKPOINT_DOMAIN, checkpoint_statement, verify_statement
 from causalmesh.policy.checkpoints import AutoDenyHandler, CheckpointHandler, evaluate_checkpoints
 from causalmesh.policy.resource import Resource, ResourceKind
 
@@ -104,6 +106,9 @@ class Gate:
         enforcing: bool = True,
         checkpoint_handler: CheckpointHandler | None = None,
         require_ledger: bool = False,
+        trusted_reviewers: Mapping[str, str] | None = None,
+        checkpoint_context: Mapping[str, Any] | None = None,
+        require_authenticated_checkpoints: bool = False,
     ) -> None:
         self.contract = contract
         self.run_id = run_id
@@ -111,6 +116,9 @@ class Gate:
         self.enforcing = enforcing
         self.require_ledger = require_ledger
         self.checkpoint_handler = checkpoint_handler or AutoDenyHandler()
+        self.trusted_reviewers = dict(trusted_reviewers or {})
+        self.checkpoint_context = dict(checkpoint_context or {})
+        self.require_authenticated_checkpoints = require_authenticated_checkpoints
 
     def check(
         self,
@@ -119,6 +127,8 @@ class Gate:
         resource: Resource,
         now_us: int,
         holds: list[Reservation] | None = None,
+        tool: str = "",
+        decision_id: str = "",
     ) -> Verdict:
         """Decide whether this agent may act on this resource.
 
@@ -142,7 +152,11 @@ class Gate:
 
         if not verdict.refused:
             checkpoint_verdict = self._check_checkpoints(
-                agent_id=agent_id, resource=resource, now_us=now_us
+                agent_id=agent_id,
+                resource=resource,
+                now_us=now_us,
+                tool=tool,
+                decision_id=decision_id,
             )
             if checkpoint_verdict is not None:
                 verdict = checkpoint_verdict
@@ -164,7 +178,13 @@ class Gate:
         return verdict
 
     def _check_checkpoints(
-        self, *, agent_id: str, resource: Resource, now_us: int
+        self,
+        *,
+        agent_id: str,
+        resource: Resource,
+        now_us: int,
+        tool: str,
+        decision_id: str,
     ) -> Verdict | None:
         """A matched, denied checkpoint as a refusing `Verdict`; `None` otherwise.
 
@@ -172,24 +192,68 @@ class Gate:
         already refused on ownership or budget does not also need a human
         decision.
         """
+        context = {
+            **self.checkpoint_context,
+            "tool": tool,
+            "decision_id": decision_id,
+        }
         decision = evaluate_checkpoints(
             self.contract.checkpoints,
             agent_id=agent_id,
             resource=resource,
             handler=self.checkpoint_handler,
             now_us=now_us,
+            attestation_context=context,
         )
         if decision is None:
             return None
+        statement = checkpoint_statement(
+            agent_id=agent_id,
+            task_id=str(context.get("task_id", "")),
+            run_id=str(context.get("run_id", "")),
+            principal_id=context.get("principal_id"),
+            mandate_id=context.get("mandate_id"),
+            tool=tool,
+            decision_id=decision_id,
+            timestamp_us=now_us,
+            checkpoint=decision.checkpoint.to_dict(),
+            resource=resource.to_dict(),
+            approved=decision.approved,
+            reason=decision.reason,
+        )
+        attestation = decision.attestation
+        reviewer_id = attestation.get("reviewer_id") if attestation else None
+        trusted_key = (
+            self.trusted_reviewers.get(reviewer_id) if isinstance(reviewer_id, str) else None
+        )
+        authenticated = bool(
+            attestation
+            and attestation.get("statement") == statement
+            and trusted_key
+            and isinstance(attestation.get("signature"), str)
+            and verify_statement(
+                trusted_key, attestation["signature"], CHECKPOINT_DOMAIN, statement
+            )
+        )
+        decision = replace(decision, authenticated=authenticated)
+        decision_detail = {
+            "checkpoint": decision.checkpoint.to_dict(),
+            "checkpoint_decision": decision.to_dict(),
+        }
+        if decision.approved and self.require_authenticated_checkpoints and not authenticated:
+            return Verdict(
+                allowed=False,
+                resource=resource,
+                reason="checkpoint approval lacks a valid trusted reviewer attestation",
+                rule="checkpoint_attestation",
+                detail=decision_detail,
+            )
         return Verdict(
             allowed=decision.approved,
             resource=resource,
             reason=decision.reason,
             rule="checkpoint",
-            detail={
-                "checkpoint": decision.checkpoint.to_dict(),
-                "checkpoint_decision": decision.to_dict(),
-            },
+            detail=decision_detail,
         )
 
     def _evaluate(

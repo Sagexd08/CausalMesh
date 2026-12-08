@@ -8,6 +8,8 @@ Exports the developer-facing types::
 
 from __future__ import annotations
 
+from causalmesh.policy.checkpoints import SignedCheckpointHandler
+
 from .config import SDKConfig, load_sdk_config
 from .errors import (
     CausalMeshError,
@@ -35,6 +37,7 @@ __all__ = [
     "EvidenceUnavailableError",
     "PolicyError",
     "SDKConfig",
+    "SignedCheckpointHandler",
     "TaskMandate",
     "ToolExecutionError",
     "ToolNotFoundError",

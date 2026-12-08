@@ -40,6 +40,7 @@ __all__ = [
     "canonical_json",
     "canonicalize",
     "normalize_text",
+    "path_match_key",
 ]
 
 
@@ -65,6 +66,34 @@ def normalize_text(text: str) -> str:
     on the text rather than on its encoding.
     """
     return unicodedata.normalize("NFC", text)
+
+
+def _lexical_path(text: str) -> str:
+    text = text.replace("\\", "/")
+    absolute = text.startswith("/")
+    parts: list[str] = []
+    for segment in text.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            elif not absolute:
+                parts.append("..")
+            continue
+        parts.append(segment)
+    joined = "/".join(parts)
+    return ("/" + joined) if absolute else joined or "."
+
+
+def path_match_key(name: str) -> str:
+    """Return a platform-independent comparison key for a path scope."""
+    normalized = _lexical_path(normalize_text(name.strip()))
+    segments = []
+    for segment in normalized.split("/"):
+        stripped = segment.rstrip(" .") if segment not in ("", "..") else segment
+        segments.append((stripped or segment).casefold())
+    return "/".join(segments)
 
 
 def _canonicalize_value(value: Any, depth: int, path: str) -> Any:

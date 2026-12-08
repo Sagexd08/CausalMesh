@@ -19,7 +19,7 @@ import {
 export const metadata = {
   title: 'CausalMesh | The Next Layer of Intelligence',
   description:
-    'The accountability layer underneath AI agents. Every action gated, signed, and recorded, with every refusal kept alongside its reason.',
+    'Give coding agents task-sized authority. Gate supported tool calls before execution, then export verifiable evidence of mandates, decisions, and outcomes.',
 };
 
 /**

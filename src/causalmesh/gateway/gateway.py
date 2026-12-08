@@ -253,6 +253,9 @@ class ToolGateway:
                 f"Use execute_async() instead of execute()."
             )
 
+        decision_id = self.reserve_event_id(agent_id)
+        aware_call.decision_id = decision_id
+
         def executor(c: ToolCall) -> Any:
             return tool.handler(**c.arguments)
 
@@ -263,6 +266,7 @@ class ToolGateway:
 
             event_id, audit_error = self._emit_event(
                 internal_result,
+                event_id=decision_id,
                 agent_id=agent_id,
                 ts=ts,
                 mutating=tool.mutating,
@@ -358,6 +362,8 @@ class ToolGateway:
             _mutating=tool_obj.mutating,
             reservations=[],
         )
+        decision_id = self.reserve_event_id(agent_id)
+        aware_call.decision_id = decision_id
 
         import inspect
 
@@ -384,6 +390,7 @@ class ToolGateway:
 
             event_id, audit_error = self._emit_event(
                 internal_result,
+                event_id=decision_id,
                 agent_id=agent_id,
                 ts=ts,
                 mutating=tool_obj.mutating,
@@ -555,6 +562,7 @@ class ToolGateway:
         self,
         result: InternalToolResult,
         *,
+        event_id: str,
         agent_id: str,
         ts: int,
         mutating: bool,
@@ -570,8 +578,6 @@ class ToolGateway:
         Returns ``(event_id, None)`` when recorded and ``(None, reason)``
         when not, so a missing record is reported rather than silent.
         """
-        with self._emit_lock:
-            event_id = self._next_event_id(agent_id)
         identity = self._identity_for(agent_id)
         resources: tuple[Resource, ...] = getattr(result.call, "resources", ())
 
@@ -666,6 +672,7 @@ class _MutatingAwareCall:
         "_mutating",
         "agent_id",
         "arguments",
+        "decision_id",
         "paths",
         "reservations",
         "resources",
@@ -682,6 +689,7 @@ class _MutatingAwareCall:
         resources: tuple[Resource, ...] = (),
         _mutating: bool = False,
         reservations: list[Reservation] | None = None,
+        decision_id: str = "",
     ) -> None:
         # Totals the gate reserved for this call, committed or released by the
         # gateway once the handler has run. `None` asks the gate for a check only.
@@ -690,6 +698,7 @@ class _MutatingAwareCall:
         self.agent_id = agent_id
         self.paths = paths
         self.arguments = arguments or {}
+        self.decision_id = decision_id
         self.resources = resources
         self._mutating = _mutating
 

@@ -22,7 +22,7 @@ from typing import Any
 
 __version__ = "0.1.0"
 
-__all__ = ["CausalMesh", "TaskMandate", "Tool", "__version__"]
+__all__ = ["CausalMesh", "SignedCheckpointHandler", "TaskMandate", "Tool", "__version__"]
 
 
 def __getattr__(name: str) -> Any:
@@ -38,4 +38,8 @@ def __getattr__(name: str) -> Any:
         from causalmesh.sdk.mandate import TaskMandate
 
         return TaskMandate
+    if name == "SignedCheckpointHandler":
+        from causalmesh.policy.checkpoints import SignedCheckpointHandler
+
+        return SignedCheckpointHandler
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

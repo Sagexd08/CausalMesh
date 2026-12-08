@@ -18,11 +18,16 @@ from typing import Any
 import pytest
 
 from causalmesh import CausalMesh, Tool
-from causalmesh.policy import ScriptedHandler, TerminalCheckpointHandler
+from causalmesh.crypto.attestation import CHECKPOINT_DOMAIN, verify_statement
+from causalmesh.crypto.keys import KeyPair
+from causalmesh.policy import ScriptedHandler, SignedCheckpointHandler, TerminalCheckpointHandler
+from causalmesh.verifier.offline import verify_chain
+from causalmesh.verifier.result import FailureKind
 
 pytestmark = pytest.mark.unit
 
 NOW = 1_000_000
+REVIEWER = KeyPair.derive(b"checkpoint-reviewer-seed-000000", "reviewer")
 
 
 def _contract(tmp_path: Path, *, arm: str = "C3") -> Path:
@@ -47,9 +52,18 @@ def _contract(tmp_path: Path, *, arm: str = "C3") -> Path:
 
 
 def _mesh(tmp_path: Path, *, arm: str = "C3", **kwargs: Any) -> CausalMesh:
+    handler = kwargs.get("checkpoint_handler")
+    if isinstance(handler, SignedCheckpointHandler):
+        kwargs.setdefault(
+            "trusted_reviewers", {handler.signing_key.actor_id: handler.signing_key.public_key_hex}
+        )
     mesh = CausalMesh.from_config(_contract(tmp_path, arm=arm), **kwargs)
     mesh.register_tool(Tool(name="write_file", handler=lambda path: "ok", resource_args=["path"]))
     return mesh
+
+
+def _signed(handler: Any) -> SignedCheckpointHandler:
+    return SignedCheckpointHandler(handler=handler, signing_key=REVIEWER)
 
 
 def _write(mesh: CausalMesh, path: str = "src/a.py") -> Any:
@@ -79,7 +93,7 @@ class TestAHandlerIsForwardedToTheGate:
                 order.append("review")
                 return True, "approved by scripted reviewer"
 
-        mesh = _mesh(tmp_path, checkpoint_handler=Approve())
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(Approve()))
         mesh.register_tool(
             Tool(
                 name="write_file", handler=lambda path: order.append("tool"), resource_args=["path"]
@@ -99,12 +113,28 @@ class TestAHandlerIsForwardedToTheGate:
         assert result.denied and result.rule == "checkpoint"
         assert calls == []
 
+    def test_a_non_boolean_handler_answer_cannot_approve(self, tmp_path: Path) -> None:
+        class InvalidDecision:
+            def decide(self, **_: Any) -> tuple[int, str]:
+                return 1, "approved"
+
+        calls: list[bool] = []
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(InvalidDecision()))
+        mesh.register_tool(
+            Tool(name="write_file", handler=lambda path: calls.append(True), resource_args=["path"])
+        )
+        result = _write(mesh)
+        assert result.denied and calls == []
+
     def test_the_constructor_accepts_it_as_well_as_from_config(self, tmp_path: Path) -> None:
         from causalmesh.policy import Contract
 
         contract = Contract.load(_contract(tmp_path))
         mesh = CausalMesh(
-            contract=contract, agent_id="alice", checkpoint_handler=ScriptedHandler([True])
+            contract=contract,
+            agent_id="alice",
+            checkpoint_handler=_signed(ScriptedHandler([True])),
+            trusted_reviewers={"reviewer": REVIEWER.public_key_hex},
         )
         mesh.register_tool(Tool(name="w", handler=lambda path: 1, resource_args=["path"]))
         assert mesh.execute(tool="w", arguments={"path": "x"}, now_us=NOW).executed
@@ -115,7 +145,7 @@ class TestTerminalHandlerThroughTheSdk:
         self, tmp_path: Path
     ) -> None:
         handler, out = _terminal("yes\n")
-        mesh = _mesh(tmp_path, checkpoint_handler=handler)
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(handler))
 
         result = _write(mesh, "src/secret.py")
 
@@ -136,14 +166,14 @@ class TestTerminalHandlerThroughTheSdk:
 
     def test_a_handler_is_consulted_once_per_call_not_per_question(self, tmp_path: Path) -> None:
         handler, _ = _terminal("yes\nno\n")
-        mesh = _mesh(tmp_path, checkpoint_handler=handler)
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(handler))
         assert _write(mesh, "a.py").executed
         assert _write(mesh, "b.py").denied
         assert len(handler.decisions()) == 2
 
     def test_a_non_mutating_tool_is_never_put_to_a_person(self, tmp_path: Path) -> None:
         handler, out = _terminal("no\n")
-        mesh = _mesh(tmp_path, checkpoint_handler=handler)
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(handler))
         mesh.register_tool(Tool(name="read", handler=lambda path: "x", mutating=False))
         result = mesh.execute(tool="read", arguments={"path": "a.py"}, now_us=NOW)
         assert result.executed
@@ -172,7 +202,7 @@ class TestWhatTheChainRecords:
         assert decision["resource"]["identity"] == "path:src/a.py"
 
     def test_an_earlier_approval_is_kept_if_a_later_path_is_malformed(self, tmp_path: Path) -> None:
-        mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([True]))
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(ScriptedHandler([True])))
         result = mesh.execute(
             tool="write_file",
             arguments={"path": "src/a.py"},
@@ -185,13 +215,14 @@ class TestWhatTheChainRecords:
         assert decision["resource"]["identity"] == "path:src/a.py"
 
     def test_an_approved_checkpoint_is_signed_and_offline_verifiable(self, tmp_path: Path) -> None:
-        mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([True]))
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(ScriptedHandler([True])))
         _write(mesh)
         event = mesh.audit_events()[-1]["event"]
         decision = event["payload"]["checkpoint_decisions"][0]
         assert event["event_type"] == "WRITE"
         assert decision["approved"] is True
         assert decision["enforced"] is True
+        assert decision["authenticated"] is True
         assert decision["resource"]["identity"] == "path:src/a.py"
 
         out = tmp_path / "approved-export"
@@ -208,11 +239,58 @@ class TestWhatTheChainRecords:
 
         def payload() -> dict[str, Any]:
             handler, _ = _terminal("no\n")
-            mesh = _mesh(tmp_path, checkpoint_handler=handler, seed=b"s" * 32)
+            mesh = _mesh(tmp_path, checkpoint_handler=_signed(handler), seed=b"s" * 32)
             _write(mesh)
             return dict(mesh.audit_events()[-1]["event"]["payload"])
 
         assert payload() == payload()
+
+    def test_an_unsigned_approval_fails_closed(self, tmp_path: Path) -> None:
+        called: list[bool] = []
+        mesh = _mesh(tmp_path, checkpoint_handler=ScriptedHandler([True]))
+        mesh.register_tool(
+            Tool(
+                name="write_file", handler=lambda path: called.append(True), resource_args=["path"]
+            )
+        )
+        result = _write(mesh)
+        decision = mesh.audit_events()[-1]["event"]["payload"]["checkpoint_decisions"][0]
+        assert result.denied and result.rule == "checkpoint_attestation"
+        assert called == []
+        assert decision["approved"] is True and decision["authenticated"] is False
+
+    def test_unknown_and_mismatched_reviewer_keys_fail_closed(self, tmp_path: Path) -> None:
+        other = KeyPair.derive(b"checkpoint-reviewer-seed-000000", "other-reviewer")
+        handler = SignedCheckpointHandler(ScriptedHandler([True]), other)
+        mesh = _mesh(tmp_path, checkpoint_handler=handler, trusted_reviewers={})
+        assert _write(mesh).denied
+        decision = mesh.audit_events()[-1]["event"]["payload"]["checkpoint_decisions"][0]
+        assert decision["authenticated"] is False
+        result = verify_chain(mesh.audit_events(), mesh.key_ring())
+        assert result.count(FailureKind.REVIEWER_UNKNOWN) == 1
+
+        wrong_key = KeyPair.derive(b"wrong-trust-root-seed-000000000", "other-reviewer")
+        handler = SignedCheckpointHandler(ScriptedHandler([True]), other)
+        mesh = _mesh(
+            tmp_path,
+            checkpoint_handler=handler,
+            trusted_reviewers={"other-reviewer": wrong_key.public_key_hex},
+        )
+        assert _write(mesh).denied
+        result = verify_chain(mesh.audit_events(), mesh.key_ring())
+        assert result.count(FailureKind.REVIEWER_ATTESTATION_INVALID) == 1
+
+    def test_review_signature_is_bound_to_this_action_and_event(self, tmp_path: Path) -> None:
+        mesh = _mesh(tmp_path, checkpoint_handler=_signed(ScriptedHandler([True])))
+        _write(mesh, "src/a.py")
+        event = mesh.audit_events()[-1]["event"]
+        decision = event["payload"]["checkpoint_decisions"][0]
+        attestation = decision["attestation"]
+        assert attestation["statement"]["decision_id"] == event["event_id"]
+        replay = dict(attestation["statement"], resource={"identity": "path:src/b.py"})
+        assert not verify_statement(
+            REVIEWER.public_key_hex, attestation["signature"], CHECKPOINT_DOMAIN, replay
+        )
 
 
 class TestAnUnenforcedArm:

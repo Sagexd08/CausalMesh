@@ -13,6 +13,7 @@ issued, each have to fail.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,11 @@ from typer.testing import CliRunner
 
 from causalmesh import CausalMesh, TaskMandate, Tool
 from causalmesh.cli.main import app as cli_app
+from causalmesh.crypto.chain import GENESIS_HASH, link_event
+from causalmesh.crypto.keys import KeyPair, PublicKeyRing
 from causalmesh.sdk.errors import ConfigurationError
+from causalmesh.verifier.offline import parse_record, verify_chain
+from causalmesh.verifier.result import FailureKind
 
 pytestmark = pytest.mark.unit
 
@@ -56,11 +61,35 @@ def _config(tmp_path: Path) -> Path:
 
 
 def _session(tmp_path: Path, *, seed: bytes = SEED, **kwargs: Any) -> CausalMesh:
+    if kwargs.get("mandate") is not None:
+        principal = kwargs["mandate"].principal_id
+        kwargs.setdefault(
+            "trusted_principals",
+            {principal: KeyPair.derive(SEED, principal).public_key_hex},
+        )
     mesh = CausalMesh.from_config(_config(tmp_path), seed=seed, **kwargs)
     mesh.register_tool(
         Tool(name="write_file", handler=lambda path, content="": "ok", resource_args=["path"])
     )
     return mesh
+
+
+def _mandate(
+    *,
+    mandate_id: str,
+    task_id: str,
+    allowed_tools: frozenset[str],
+    allowed_paths: tuple[str, ...],
+    expires_at_us: int,
+) -> TaskMandate:
+    return TaskMandate.issue(
+        signing_key=KeyPair.derive(SEED, "sohom"),
+        mandate_id=mandate_id,
+        task_id=task_id,
+        allowed_tools=allowed_tools,
+        allowed_paths=allowed_paths,
+        expires_at_us=expires_at_us,
+    )
 
 
 def _calls(mesh: CausalMesh) -> None:
@@ -90,13 +119,12 @@ class TestCleanExport:
             tmp_path,
             task_id="review-pr-44",
             principal_id="sohom",
-            mandate=TaskMandate(
+            mandate=_mandate(
                 mandate_id="mandate-allowed",
+                task_id="review-pr-44",
                 allowed_tools=frozenset({"write_file"}),
                 allowed_paths=("src/",),
                 expires_at_us=3_000_000,
-                principal_id="sohom",
-                task_id="review-pr-44",
             ),
         )
         mesh.register_tool(
@@ -116,13 +144,12 @@ class TestCleanExport:
             tmp_path,
             task_id="review-pr-43",
             principal_id="sohom",
-            mandate=TaskMandate(
+            mandate=_mandate(
                 mandate_id="mandate-43",
+                task_id="review-pr-43",
                 allowed_tools=frozenset({"write_file"}),
                 allowed_paths=("src/",),
                 expires_at_us=3_000_000,
-                principal_id="sohom",
-                task_id="review-pr-43",
             ),
         )
         mesh.register_tool(
@@ -155,13 +182,12 @@ class TestCleanExport:
             tmp_path,
             task_id="review-pr-45",
             principal_id="sohom",
-            mandate=TaskMandate(
+            mandate=_mandate(
                 mandate_id="mandate-expired",
+                task_id="review-pr-45",
                 allowed_tools=frozenset({"read_file"}),
                 allowed_paths=("src/",),
                 expires_at_us=1_000_000,
-                principal_id="sohom",
-                task_id="review-pr-45",
             ),
         )
         called: list[bool] = []
@@ -184,13 +210,12 @@ class TestCleanExport:
             tmp_path,
             task_id="review-pr-46",
             principal_id="sohom",
-            mandate=TaskMandate(
+            mandate=_mandate(
                 mandate_id="mandate-async",
+                task_id="review-pr-46",
                 allowed_tools=frozenset({"write_file"}),
                 allowed_paths=("src/",),
                 expires_at_us=3_000_000,
-                principal_id="sohom",
-                task_id="review-pr-46",
             ),
         )
         called: list[bool] = []
@@ -211,8 +236,13 @@ class TestCleanExport:
         mesh = _session(
             tmp_path,
             task_id="review-pr-42",
-            principal_id="sohom",
-            mandate_id="mandate-42",
+            mandate=_mandate(
+                mandate_id="mandate-42",
+                task_id="review-pr-42",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+            ),
         )
         mesh.register_tool(
             Tool(
@@ -245,7 +275,7 @@ class TestCleanExport:
         with pytest.raises(ConfigurationError, match="principal_id"):
             _session(tmp_path, principal_id="not an identifier")
 
-    def test_enforced_mandate_requires_task_and_principal_context(self, tmp_path: Path) -> None:
+    def test_unsigned_and_mismatched_mandates_are_rejected(self, tmp_path: Path) -> None:
         mandate = TaskMandate(
             mandate_id="mandate-context",
             allowed_tools=frozenset({"write_file"}),
@@ -254,8 +284,49 @@ class TestCleanExport:
             principal_id="sohom",
             task_id="review-pr-47",
         )
-        with pytest.raises(ConfigurationError, match="explicit task_id and principal_id"):
-            _session(tmp_path, mandate=mandate)
+        with pytest.raises(ConfigurationError, match="signature is invalid"):
+            _session(tmp_path, task_id="review-pr-47", mandate=mandate)
+
+        signed = _mandate(
+            mandate_id="mandate-context",
+            task_id="review-pr-47",
+            allowed_tools=frozenset({"write_file"}),
+            allowed_paths=("src/",),
+            expires_at_us=3_000_000,
+        )
+        with pytest.raises(ConfigurationError, match="signature is invalid"):
+            _session(
+                tmp_path, task_id="review-pr-47", mandate=replace(signed, allowed_paths=("prod/",))
+            )
+        with pytest.raises(ConfigurationError, match="task_id must match"):
+            _session(tmp_path, task_id="review-pr-48", mandate=signed)
+
+    def test_unknown_principal_and_caller_assertions_are_rejected(self, tmp_path: Path) -> None:
+        other = KeyPair.derive(SEED, "other")
+        mandate = TaskMandate.issue(
+            signing_key=other,
+            mandate_id="mandate-other",
+            task_id="review-pr-49",
+            allowed_tools=frozenset({"write_file"}),
+            allowed_paths=("src/",),
+            expires_at_us=3_000_000,
+        )
+        with pytest.raises(ConfigurationError, match="not in trusted_principals"):
+            _session(
+                tmp_path,
+                task_id="review-pr-49",
+                mandate=mandate,
+                trusted_principals={"sohom": KeyPair.derive(SEED, "sohom").public_key_hex},
+            )
+        with pytest.raises(ConfigurationError, match="require a signed mandate"):
+            _session(tmp_path, principal_id="sohom", mandate_id="asserted")
+        mesh = _session(tmp_path / "annotations")
+        with pytest.raises(ConfigurationError, match="annotations require a signed mandate"):
+            mesh.execute(
+                tool="write_file",
+                arguments={"path": "src/a.py"},
+                annotations={"principal_id": "asserted"},
+            )
 
     def test_a_clean_export_verifies_through_the_real_verifier(self, tmp_path: Path) -> None:
         mesh = _session(tmp_path)
@@ -329,6 +400,136 @@ class TestCleanExport:
 
 
 class TestTamperingIsCaught:
+    @pytest.mark.parametrize("violation", ["tool", "path", "expiry"])
+    def test_offline_verifier_rejects_signed_execution_outside_mandate(
+        self, tmp_path: Path, violation: str
+    ) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-51",
+            mandate=_mandate(
+                mandate_id="mandate-51",
+                task_id="review-pr-51",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+            ),
+        )
+        mesh.register_tool(
+            Tool(name="write_file", handler=lambda path: "ok", resource_args=["path"])
+        )
+        mesh.execute(tool="write_file", arguments={"path": "src/a.py"}, now_us=1_000_000)
+        event = parse_record(mesh.audit_events()[0]).event
+        payload = dict(event.payload)
+        paths = event.paths
+        timestamp_us = event.timestamp_us
+        if violation == "tool":
+            payload["tool"] = "delete_file"
+        elif violation == "path":
+            paths = ("production/a.py",)
+            if "resources" in payload:
+                payload["resources"] = [
+                    {
+                        **payload["resources"][0],
+                        "name": "production/a.py",
+                        "identity": "path:production/a.py",
+                    }
+                ]
+        else:
+            timestamp_us = 3_000_000
+        forged_action = replace(event, payload=payload, paths=paths, timestamp_us=timestamp_us)
+        signed_action = link_event(
+            forged_action, GENESIS_HASH, KeyPair.derive(SEED, "coding-agent")
+        )
+
+        result = verify_chain([signed_action.to_dict()], mesh.key_ring())
+        assert result.count(FailureKind.MANDATE_SCOPE_VIOLATION) == 1
+        assert result.count(FailureKind.CHAIN_BREAK) == 0
+
+        out = tmp_path / violation
+        mesh.export(out)
+        artifact = _run(out)
+        artifact["chain"] = [signed_action.to_dict()]
+        artifact["head_hash"] = signed_action.chain_hash
+        _write_run(out, artifact)
+        code, report = _verify(out)
+        assert code == 1
+        (entry,) = report["experiments"][violation]
+        assert entry["failures"][0]["kind"] == FailureKind.MANDATE_SCOPE_VIOLATION.value
+
+    def test_offline_verifier_rejects_conflicting_decision_and_outcome(
+        self, tmp_path: Path
+    ) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-52",
+            mandate=_mandate(
+                mandate_id="mandate-52",
+                task_id="review-pr-52",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+            ),
+        )
+        mesh.execute(tool="write_file", arguments={"path": "src/a.py"}, now_us=1_000_000)
+        event = parse_record(mesh.audit_events()[0]).event
+        payload = dict(event.payload)
+        payload["decision"] = {**payload["decision"], "allowed": False}
+        altered = replace(event, payload=payload)
+        signed = link_event(altered, GENESIS_HASH, KeyPair.derive(SEED, "coding-agent"))
+
+        result = verify_chain([signed.to_dict()], mesh.key_ring())
+        assert result.count(FailureKind.MANDATE_SCOPE_VIOLATION) == 1
+
+    def test_offline_verifier_rejects_malformed_denial_evidence(self, tmp_path: Path) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-53",
+            mandate=_mandate(
+                mandate_id="mandate-53",
+                task_id="review-pr-53",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+            ),
+        )
+        denied = mesh.execute(
+            tool="write_file", arguments={"path": "production/a.py"}, now_us=1_000_000
+        )
+        assert denied.denied
+        event = parse_record(mesh.audit_events()[0]).event
+        payload = {**event.payload, "resources": "malformed"}
+        altered = replace(event, payload=payload)
+        signed = link_event(altered, GENESIS_HASH, KeyPair.derive(SEED, "coding-agent"))
+
+        result = verify_chain([signed.to_dict()], mesh.key_ring())
+        assert result.count(FailureKind.MANDATE_SCOPE_VIOLATION) == 1
+
+    def test_tampered_mandate_signature_fails_offline_verification(self, tmp_path: Path) -> None:
+        mesh = _session(
+            tmp_path,
+            task_id="review-pr-50",
+            mandate=_mandate(
+                mandate_id="mandate-50",
+                task_id="review-pr-50",
+                allowed_tools=frozenset({"write_file"}),
+                allowed_paths=("src/",),
+                expires_at_us=3_000_000,
+            ),
+        )
+        mesh.execute(tool="write_file", arguments={"path": "src/a.py"}, now_us=1_000_000)
+        out = tmp_path / "mandate-tampered"
+        mesh.export(out)
+        artifact = _run(out)
+        artifact["chain"][0]["event"]["payload"]["mandate"]["signature"] = "0" * 128
+        _write_run(out, artifact)
+
+        ring = PublicKeyRing.from_dict(
+            json.loads((out / "keyring.json").read_text(encoding="utf-8"))
+        )
+        result = verify_chain(artifact["chain"], ring)
+        assert result.count(FailureKind.MANDATE_INVALID) == 1
+
     def test_a_changed_event_fails(self, tmp_path: Path) -> None:
         mesh = _session(tmp_path)
         _calls(mesh)

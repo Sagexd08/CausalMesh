@@ -18,11 +18,11 @@ export function GateSection() {
   return (
     <Section id="system">
       <div className="grid grid-cols-1 gap-x-16 gap-y-12 lg:grid-cols-[0.8fr_1.2fr] lg:items-end">
-        <SectionHead index="01 / Gate" title="Every action passes one gate.">
-          A contract declares who may write what, spend what, and call where.
-          The gate answers with a Verdict, returned rather than raised, naming
-          the rule that fired and the holder or limit involved. These four are
-          this repository&rsquo;s own contract, checked by the real CLI.
+        <SectionHead index="01 / Gate" title="Constrain coding work at the tool boundary.">
+          Route supported tool calls through a task mandate and contract before
+          the handler runs. The gate returns a Verdict naming the rule that
+          fired and the holder or limit involved. These four are this
+          repository&rsquo;s own contract, checked by the real CLI.
         </SectionHead>
         <Reveal index={2}>
           <MetricGrid className="sm:grid-cols-4">

@@ -352,22 +352,26 @@ class EvidenceStore(ChainStore):
         self._lock_file.release()
 
 
-def resume_chain(relay: Relay, store: EvidenceStore, *, run_id: str) -> int:
+def resume_chain(
+    relay: Relay,
+    store: EvidenceStore,
+    *,
+    run_id: str,
+    key_ring: PublicKeyRing | None = None,
+) -> int:
     """Verify what the store loaded and continue the relay's chain from it.
 
     Returns the number of records resumed (0 for a new or empty file).
 
-    The check is against ``relay.key_ring()``, this session's own keys, and
-    not the keys embedded in the records: a file signed by other keys is not
-    this session's chain to extend, and extending it would attribute the old
-    records to whoever holds today's keys.  Any failure refuses the resume
-    and leaves the file untouched.
+    The check is against this session's keys and trusted authority roots, not
+    the keys embedded in the records. Any failure refuses the resume and
+    leaves the file untouched.
     """
     records = store.records()
     if not records:
         return 0
 
-    result = verify_chain(records, relay.key_ring())
+    result = verify_chain(records, key_ring or relay.key_ring())
     if not result.valid:
         shown = "; ".join(f"{f.kind.value}: {f.detail}" for f in result.failures[:3])
         raise EvidenceCorruptError(

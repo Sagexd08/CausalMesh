@@ -3,9 +3,9 @@ title: The evidence model
 description: What is recorded, what is immutable, and what "verifiable" means precisely.
 ---
 
-## Everything an agent does becomes an event
+## Mediated tool calls become events
 
-Every tool call passes through `LifecycleBoundary.invoke`, which gates it
+Each SDK tool call passes through `LifecycleBoundary.invoke`, which gates it
 before execution and records it afterwards — **including denials and
 failures**. The event is emitted after execution, carrying the real outcome:
 
@@ -54,6 +54,12 @@ test_the_verifier_needs_only_events_and_crypto
 That matters because offline verification is the entire audit story: if the
 verifier needed the relay, an auditor would need the very component whose
 output they are checking.
+
+For SDK events with a signed task mandate, verification also recomputes tool,
+path, and expiry scope for every recorded action. A denied out-of-scope attempt
+is valid evidence; an executed out-of-scope action is a
+`mandate_scope_violation`. This says what the exported record proves, not that
+unmediated actions could not have happened.
 
 ## What the chain detects
 

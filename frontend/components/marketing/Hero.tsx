@@ -25,8 +25,8 @@ export function Hero() {
           of Intelligence
         </h1>
         <p className="hero-sub enter" style={{ '--i': 3 } as CSSProperties}>
-          The accountability layer underneath AI agents. Every action gated,
-          signed, and recorded, with every refusal kept alongside its reason.
+          Give coding agents task-sized authority. Gate supported tool calls
+          before execution, then export verifiable mandate and decision evidence.
         </p>
         <div className="hero-ctas enter" style={{ '--i': 4 } as CSSProperties}>
           <TrackedLink

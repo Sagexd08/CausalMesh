@@ -137,8 +137,11 @@ class CausalMesh:
                     without an explicit ``agent_id``.
         task_id:    Stable task identifier signed into each event.
         principal_id, mandate_id:
-                    Caller-asserted authority references signed into each
-                    event; this SDK does not authenticate or enforce them.
+                    Optional references that must match the signed mandate.
+        trusted_principals:
+                    Operator-supplied principal ids mapped to public keys.
+        trusted_reviewers:
+                    Operator-supplied reviewer ids mapped to public keys.
         contract:   A pre-loaded ``Contract`` object.  Use
                     ``CausalMesh.from_config()`` to load from a file.
         run_id:     Identifier for this session's evidence chain.  It is
@@ -174,8 +177,9 @@ class CausalMesh:
         checkpoint_handler:
                     Decides a matched ``policy.checkpoints`` rule.  When
                     omitted the gate's default applies: refuse every matched
-                    checkpoint.  Pass a ``TerminalCheckpointHandler`` to ask
-                    a person at a terminal.
+                    checkpoint.  SDK approvals must use a
+                    ``SignedCheckpointHandler`` whose key is also present in
+                    ``trusted_reviewers``.
         evidence_path: An append-only JSONL file the session writes every signed
                     record to (flushed and ``fsync``-ed per event).  If the file
                     already holds a chain it is verified against this session's
@@ -200,6 +204,8 @@ class CausalMesh:
         principal_id: str | None = None,
         mandate_id: str | None = None,
         mandate: TaskMandate | None = None,
+        trusted_principals: Mapping[str, str] | None = None,
+        trusted_reviewers: Mapping[str, str] | None = None,
         seed: bytes | None = None,
         agents: Iterable[str] = (),
         ledger: Ledger | None = None,
@@ -227,13 +233,26 @@ class CausalMesh:
                 not isinstance(value, str) or not _IDENTIFIER.fullmatch(value)
             ):
                 raise ConfigurationError(f"{field} must be a valid identifier, got {value!r}")
-        if mandate is not None and mandate_id not in (None, mandate.mandate_id):
-            raise ConfigurationError("mandate_id must match mandate.mandate_id")
-        if mandate is not None and (task_id == "sdk-task" or principal_id is None):
-            raise ConfigurationError(
-                "an enforced task mandate requires explicit task_id and principal_id"
-            )
-        mandate_id = mandate.mandate_id if mandate is not None else mandate_id
+        if mandate is None and (principal_id is not None or mandate_id is not None):
+            raise ConfigurationError("principal_id and mandate_id require a signed mandate")
+        self._trusted_principals = _validate_trust_map("trusted_principals", trusted_principals)
+        self._trusted_reviewers = _validate_trust_map("trusted_reviewers", trusted_reviewers)
+        if mandate is not None:
+            trusted_key = self._trusted_principals.get(mandate.principal_id)
+            if trusted_key is None:
+                raise ConfigurationError(
+                    f"principal {mandate.principal_id!r} is not in trusted_principals"
+                )
+            if not mandate.verify(trusted_key):
+                raise ConfigurationError("task mandate signature is invalid")
+            if task_id != mandate.task_id:
+                raise ConfigurationError("task_id must match the signed mandate")
+            if principal_id not in (None, mandate.principal_id):
+                raise ConfigurationError("principal_id must match the signed mandate")
+            if mandate_id not in (None, mandate.mandate_id):
+                raise ConfigurationError("mandate_id must match the signed mandate")
+            principal_id = mandate.principal_id
+            mandate_id = mandate.mandate_id
         self._agent_id = agent_id
         self._claims = claims
         self._claim_sequence = 0
@@ -253,6 +272,18 @@ class CausalMesh:
         self._evidence: EvidenceStore | None = None
 
         agent_ids = sorted({agent_id, *(role.agent_id for role in contract.roles), *agents})
+        collisions = {
+            f"{kind}__{identity}"
+            for kind, identities in (
+                ("principal", self._trusted_principals),
+                ("reviewer", self._trusted_reviewers),
+            )
+            for identity in identities
+        } & set(agent_ids)
+        if collisions:
+            raise ConfigurationError(
+                f"agent ids collide with trust-root key ids: {sorted(collisions)}"
+            )
         store: ChainStore | None = None
         if persist_to is not None:
             try:
@@ -274,15 +305,28 @@ class CausalMesh:
                 store=store,
                 claims=claims,
                 checkpoint_handler=checkpoint_handler,
+                trusted_reviewers=self._trusted_reviewers,
+                checkpoint_context={
+                    "task_id": task_id,
+                    "run_id": self._run_id,
+                    "principal_id": principal_id,
+                    "mandate_id": mandate_id,
+                },
+                require_authenticated_checkpoints=True,
             )
             if self._evidence is not None:
-                resumed = resume_chain(self._relay, self._evidence, run_id=self._run_id)
+                resumed = resume_chain(
+                    self._relay,
+                    self._evidence,
+                    run_id=self._run_id,
+                    key_ring=self.key_ring(),
+                )
         except BaseException:
             if store is not None:
                 store.close()
             raise
         if persist_to is not None:
-            _write_json(Path(persist_to) / _KEYRING_FILE, self._relay.key_ring().to_dict())
+            _write_json(Path(persist_to) / _KEYRING_FILE, self.key_ring().to_dict())
 
         def _identity_factory(aid: str) -> EventIdentity:
             return make_identity(aid, contract=contract, run_id=self._run_id, task_id=task_id)
@@ -317,6 +361,8 @@ class CausalMesh:
         principal_id: str | None = None,
         mandate_id: str | None = None,
         mandate: TaskMandate | None = None,
+        trusted_principals: Mapping[str, str] | None = None,
+        trusted_reviewers: Mapping[str, str] | None = None,
         seed: bytes | None = None,
         agents: Iterable[str] = (),
         ledger: Ledger | None = None,
@@ -330,8 +376,9 @@ class CausalMesh:
     ) -> CausalMesh:
         """Build a ``CausalMesh`` from a ``causalmesh.yaml`` file.
 
-        ``run_id``, ``task_id``, ``principal_id``, ``mandate_id``, ``seed``,
-        ``agents``, ``ledger``, ``claims``,
+        ``run_id``, ``task_id``, ``principal_id``, ``mandate_id``, ``mandate``,
+        ``trusted_principals``, ``trusted_reviewers``, ``seed``, ``agents``,
+        ``ledger``, ``claims``,
         ``checkpoint_handler``, the clock arguments, ``persist_to``,
         ``evidence_path`` and ``recover_evidence`` are passed through to the constructor; see the class docstring.
 
@@ -357,6 +404,8 @@ class CausalMesh:
                 principal_id=principal_id,
                 mandate_id=mandate_id,
                 mandate=mandate,
+                trusted_principals=trusted_principals,
+                trusted_reviewers=trusted_reviewers,
                 seed=seed,
                 agents=agents,
                 ledger=ledger,
@@ -436,11 +485,7 @@ class CausalMesh:
         """
         aid = agent_id or self._agent_id
         self._require_evidence_writable()
-        event_annotations = dict(annotations or {})
-        if self._principal_id is not None:
-            event_annotations["principal_id"] = self._principal_id
-        if self._mandate_id is not None:
-            event_annotations["mandate_id"] = self._mandate_id
+        event_annotations = self._event_annotations(annotations)
         return self._gateway.execute(
             aid,
             tool,
@@ -466,11 +511,7 @@ class CausalMesh:
         """
         aid = agent_id or self._agent_id
         self._require_evidence_writable()
-        event_annotations = dict(annotations or {})
-        if self._principal_id is not None:
-            event_annotations["principal_id"] = self._principal_id
-        if self._mandate_id is not None:
-            event_annotations["mandate_id"] = self._mandate_id
+        event_annotations = self._event_annotations(annotations)
         return await self._gateway.execute_async(
             agent_id=aid,
             tool=tool,
@@ -665,7 +706,7 @@ class CausalMesh:
         destination = Path(directory)
         run_path = destination / _RUN_FILE
         keyring_path = destination / _KEYRING_FILE
-        ring = self._relay.key_ring()
+        ring = self.key_ring()
         ring_text = _json_text(ring.to_dict())
         if run_path.exists():
             raise FileExistsError(
@@ -731,8 +772,11 @@ class CausalMesh:
         return self._relay.head_hash
 
     def key_ring(self) -> PublicKeyRing:
-        """The public keys this session signs with."""
-        return self._relay.key_ring()
+        """Agent signing keys and the external trust roots used by this session."""
+        keys = self._relay.key_ring().to_dict()
+        keys.update({f"principal__{key}": value for key, value in self._trusted_principals.items()})
+        keys.update({f"reviewer__{key}": value for key, value in self._trusted_reviewers.items()})
+        return PublicKeyRing(keys=keys)
 
     def export_evidence(self, path: str | Path) -> Path:
         """Write this session's whole chain to `path` as JSONL, atomically.
@@ -749,7 +793,7 @@ class CausalMesh:
         return write_evidence(destination, self._relay.records())
 
     def export_public_keys(self, directory: str | Path) -> list[Path]:
-        """Write one ``<agent_id>.pub`` per agent into `directory`.
+        """Write the signing and trust-root public keys into `directory`.
 
         The format ``causalmesh verify --keys`` reads.  Only public keys are
         written.  A ring exported from the machine that also holds the log is
@@ -794,6 +838,16 @@ class CausalMesh:
         if failure is not None:
             raise EvidenceUnavailableError(failure)
 
+    def _event_annotations(self, annotations: Mapping[str, str] | None) -> dict[str, str]:
+        result = dict(annotations or {})
+        authority = {"principal_id": self._principal_id, "mandate_id": self._mandate_id}
+        if self._principal_id is None and any(key in result for key in authority):
+            raise ConfigurationError(
+                "principal_id and mandate_id annotations require a signed mandate"
+            )
+        result.update({key: value for key, value in authority.items() if value is not None})
+        return result
+
 
 # ------------------------------------------------------------------ #
 # Internal assembly                                                    #
@@ -810,6 +864,9 @@ def _build_runtime(
     store: ChainStore | None = None,
     claims: ClaimRegistry | None = None,
     checkpoint_handler: CheckpointHandler | None = None,
+    trusted_reviewers: Mapping[str, str] | None = None,
+    checkpoint_context: Mapping[str, Any] | None = None,
+    require_authenticated_checkpoints: bool = False,
 ) -> tuple[Relay, LifecycleBoundary, ContractGate]:
     """Assemble the relay, boundary, and gate for one SDK session.
 
@@ -828,6 +885,9 @@ def _build_runtime(
         run_id=run_id,
         registry=claims,  # None unless the caller opted in to leases
         checkpoint_handler=checkpoint_handler,
+        trusted_reviewers=trusted_reviewers,
+        checkpoint_context=checkpoint_context,
+        require_authenticated_checkpoints=require_authenticated_checkpoints,
         enforcing=contract.arm == "C3",
         ledger=ledger,
         require_ledger=True,
@@ -866,3 +926,18 @@ def _same_file(a: Path, b: Path) -> bool:
         return a.resolve() == b.resolve()
     except OSError:
         return a.absolute() == b.absolute()
+
+
+def _validate_trust_map(name: str, values: Mapping[str, str] | None) -> dict[str, str]:
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise ConfigurationError(f"{name} must map trusted identifiers to public keys")
+    result: dict[str, str] = {}
+    for identity, public_key in values.items():
+        if not isinstance(identity, str) or not _IDENTIFIER.fullmatch(identity):
+            raise ConfigurationError(f"{name} contains an invalid identifier: {identity!r}")
+        if not isinstance(public_key, str) or not re.fullmatch(r"[0-9a-f]{64}", public_key):
+            raise ConfigurationError(f"{name}[{identity!r}] must be a 32-byte lowercase hex key")
+        result[identity] = public_key
+    return result

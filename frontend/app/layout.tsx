@@ -23,17 +23,17 @@ export const metadata: Metadata = {
   metadataBase: new URL('https://causalmesh.vercel.app'),
   title: 'CausalMesh — Coordination you can prove',
   description:
-    'A coordination substrate for fleets of autonomous coding agents, with cryptographically verifiable evidence of everything every agent did.',
+    'Task-scoped policy gates and verifiable evidence for coding-agent tool calls.',
   openGraph: {
     title: 'CausalMesh — Coordination you can prove',
-    description: 'Gate every action. Sign every action. Record every refusal with its reason.',
+    description: 'Bound coding-agent work to a task. Verify decisions and outcomes in a signed evidence chain.',
     images: ['/og-image.png'],
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
     title: 'CausalMesh — Coordination you can prove',
-    description: 'Gate every action. Sign every action. Record every refusal with its reason.',
+    description: 'Bound coding-agent work to a task. Verify decisions and outcomes in a signed evidence chain.',
     images: ['/og-image.png'],
   },
 };

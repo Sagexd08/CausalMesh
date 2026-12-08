@@ -129,6 +129,14 @@ causalmesh verify --run path/to/a/run_dir   # one exported run, anywhere
 
 The last form is the one that matters for an audit: it needs no checkout, no
 index and no relay — just the directory. That is the clean-room check (§82).
+When the run contains a signed task mandate, verification also checks each
+recorded SDK tool action against its allowed tools, paths, and expiry. An
+out-of-scope attempt verifies only when its event records a denial.
+
+This checks the signed records that were exported. It does not prove that every
+possible action passed through the SDK boundary, that the event is truthful,
+or that the chain has not been shortened; use an independently held key ring
+and an external head anchor for those trust questions.
 
 A tampered chain is refused with the mismatch named, rather than reported as
 a warning:

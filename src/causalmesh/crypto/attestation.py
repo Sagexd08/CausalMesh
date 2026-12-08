@@ -29,4 +29,43 @@ def verify_statement(
     return verify_signature(public_key_hex, signature_hex, statement_bytes(domain, statement))
 
 
-__all__ = ["CHECKPOINT_DOMAIN", "MANDATE_DOMAIN", "sign_statement", "statement_bytes", "verify_statement"]
+def checkpoint_statement(
+    *,
+    agent_id: str,
+    task_id: str,
+    run_id: str,
+    principal_id: str | None,
+    mandate_id: str | None,
+    tool: str,
+    decision_id: str,
+    timestamp_us: int,
+    checkpoint: Mapping[str, Any],
+    resource: Mapping[str, Any],
+    approved: bool,
+    reason: str,
+) -> dict[str, Any]:
+    """Canonical action context a reviewer signs and the offline verifier rebuilds."""
+    return {
+        "agent_id": agent_id,
+        "approved": approved,
+        "checkpoint": dict(checkpoint),
+        "decision_id": decision_id,
+        "mandate_id": mandate_id,
+        "principal_id": principal_id,
+        "reason": reason,
+        "resource": dict(resource),
+        "run_id": run_id,
+        "task_id": task_id,
+        "timestamp_us": timestamp_us,
+        "tool": tool,
+    }
+
+
+__all__ = [
+    "CHECKPOINT_DOMAIN",
+    "MANDATE_DOMAIN",
+    "checkpoint_statement",
+    "sign_statement",
+    "statement_bytes",
+    "verify_statement",
+]

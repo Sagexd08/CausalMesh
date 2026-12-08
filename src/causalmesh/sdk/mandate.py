@@ -56,7 +56,8 @@ class TaskMandate:
         if not normalized:
             raise ValueError("allowed_paths must contain at least one path")
         if self.signature is not None and (
-            not isinstance(self.signature, str) or not re.fullmatch(r"[0-9a-f]{128}", self.signature)
+            not isinstance(self.signature, str)
+            or not re.fullmatch(r"[0-9a-f]{128}", self.signature)
         ):
             raise ValueError("signature must be a 64-byte lowercase hexadecimal Ed25519 signature")
         object.__setattr__(self, "allowed_paths", normalized)

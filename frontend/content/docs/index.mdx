@@ -1,6 +1,6 @@
 ---
 title: CausalMesh
-description: A coordination substrate for fleets of autonomous coding agents, with cryptographically verifiable evidence of everything every agent did.
+description: Task-scoped policy gates and verifiable evidence for coding-agent tool calls.
 ---
 
 Put four coding agents on one repository and they interfere. They make stale
@@ -8,9 +8,10 @@ reads, duplicate each other's work, and overwrite each other's changes.
 Every one of those is a **coordination** failure rather than a capability
 failure — each agent is doing competent work, and the system is what loses.
 
-CausalMesh sits between the fleet and the repository. Every action passes a
-gate, every action is signed into a hash chain, and conflicting writes are
-refused with the reason recorded.
+CausalMesh can sit at the tool boundary between agents and a repository. Tool
+calls routed through that boundary are checked against the configured gate
+before execution, then recorded in a signed hash chain. Conflicting writes can
+be refused when exclusive claims are enabled, with the reason recorded.
 
 It also answers a question nobody has answered cleanly:
 

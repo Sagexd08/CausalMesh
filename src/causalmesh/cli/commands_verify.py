@@ -110,6 +110,7 @@ def _verify_records(
         "arm": arm,
         "detail": "; ".join(details),
         "events": result.events,
+        "failures": [failure.to_dict() for failure in result.failures],
         "head_hash": result.head_hash,
         "key_ring_fingerprint": result.key_ring_fingerprint,
         "keys": keys_source or ("operator" if ring is not None else "embedded"),

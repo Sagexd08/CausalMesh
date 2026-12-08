@@ -15,8 +15,10 @@ from typing import Any
 
 import pytest
 
-from causalmesh import CausalMesh, Tool
+from causalmesh import CausalMesh, TaskMandate, Tool
 from causalmesh.crypto.chain import GENESIS_HASH
+from causalmesh.crypto.keys import KeyPair
+from causalmesh.policy import ScriptedHandler, SignedCheckpointHandler
 from causalmesh.sdk import (
     EvidenceCorruptError,
     EvidenceError,
@@ -360,6 +362,47 @@ class TestSingleWriter:
             _mesh(tmp_path, evidence)
         with _mesh(tmp_path, evidence) as reopened:
             assert reopened.evidence_path == evidence
+
+    def test_resume_verifies_signed_authority_and_checkpoint_roots(self, tmp_path: Path) -> None:
+        contract = _contract(tmp_path)
+        contract.write_text(
+            contract.read_text(encoding="utf-8")
+            + "  checkpoints:\n    - on: path\n      require: human\n",
+            encoding="utf-8",
+        )
+        principal = KeyPair.derive(SEED, "principal")
+        reviewer = KeyPair.derive(SEED, "reviewer")
+        mandate = TaskMandate.issue(
+            signing_key=principal,
+            mandate_id="resume-mandate",
+            task_id="resume-task",
+            allowed_tools=frozenset({"write_file"}),
+            allowed_paths=("src/",),
+            expires_at_us=3_000_000,
+        )
+        evidence = tmp_path / "trusted-resume.jsonl"
+        context = {
+            "task_id": "resume-task",
+            "mandate": mandate,
+            "trusted_principals": {"principal": principal.public_key_hex},
+            "trusted_reviewers": {"reviewer": reviewer.public_key_hex},
+        }
+        with _mesh(
+            tmp_path,
+            evidence,
+            **context,
+            checkpoint_handler=SignedCheckpointHandler(ScriptedHandler([True]), reviewer),
+        ) as mesh:
+            assert _write(mesh, 0).executed
+
+        with _mesh(
+            tmp_path,
+            evidence,
+            **context,
+            checkpoint_handler=SignedCheckpointHandler(ScriptedHandler([True]), reviewer),
+        ) as mesh:
+            assert _write(mesh, 1).executed
+            assert verify_chain(load_evidence(evidence), mesh.key_ring()).valid
 
 
 class TestConcurrency:

@@ -23,8 +23,15 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..crypto.attestation import (
+    CHECKPOINT_DOMAIN,
+    MANDATE_DOMAIN,
+    checkpoint_statement,
+    verify_statement,
+)
 from ..crypto.chain import GENESIS_HASH, ChainedEvent, compute_chain_hash
 from ..crypto.keys import PublicKeyRing, verify_signature
+from ..events.canonical import path_match_key
 from ..events.schema import SCHEMA_VERSION, Event, EventIdentity, EventType
 from .result import AnchorStatus, FailureKind, VerificationFailure, VerificationResult
 
@@ -335,6 +342,9 @@ def verify_chain(
                 )
             )
 
+        failures.extend(_verify_task_authority(event, key_ring, index))
+        failures.extend(_verify_checkpoint_attestations(event, key_ring, index))
+
         if event.event_id in seen_event_ids:
             failures.append(
                 VerificationFailure(
@@ -363,3 +373,285 @@ def verify_chain(
         schema_versions=tuple(sorted(schema_versions)),
         actors=tuple(sorted(actors)),
     )
+
+
+def _verify_task_authority(
+    event: Event, key_ring: PublicKeyRing, index: int
+) -> list[VerificationFailure]:
+    payload = event.payload
+    mandate = payload.get("mandate")
+    if mandate is None:
+        if "principal_id" in payload or "mandate_id" in payload:
+            return [
+                VerificationFailure(
+                    kind=FailureKind.MANDATE_INVALID,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail="principal or mandate reference is present without a signed mandate",
+                )
+            ]
+        return []
+    if not isinstance(mandate, dict):
+        return [
+            VerificationFailure(
+                kind=FailureKind.MANDATE_INVALID,
+                index=index,
+                event_id=event.event_id,
+                sequence=event.sequence,
+                detail="mandate is not an object",
+            )
+        ]
+
+    principal_id = mandate.get("principal_id")
+    principal_key = (
+        key_ring.public_key_for(f"principal__{principal_id}")
+        if isinstance(principal_id, str)
+        else None
+    )
+    if principal_key is None:
+        return [
+            VerificationFailure(
+                kind=FailureKind.PRINCIPAL_UNKNOWN,
+                index=index,
+                event_id=event.event_id,
+                sequence=event.sequence,
+                detail=f"mandate principal {principal_id!r} is not in the trusted key ring",
+            )
+        ]
+
+    signed_fields = (
+        "allowed_paths",
+        "allowed_tools",
+        "expires_at_us",
+        "mandate_id",
+        "principal_id",
+        "task_id",
+    )
+    if any(field not in mandate for field in signed_fields):
+        valid = False
+    else:
+        statement = {field: mandate[field] for field in signed_fields}
+        try:
+            valid = (
+                mandate.get("signature") is not None
+                and verify_statement(principal_key, mandate["signature"], MANDATE_DOMAIN, statement)
+                and payload.get("principal_id") == principal_id
+                and payload.get("mandate_id") == mandate.get("mandate_id")
+                and event.identity.task_id == mandate.get("task_id")
+            )
+        except (TypeError, ValueError):
+            valid = False
+    if not valid:
+        return [
+            VerificationFailure(
+                kind=FailureKind.MANDATE_INVALID,
+                index=index,
+                event_id=event.event_id,
+                sequence=event.sequence,
+                detail="mandate signature or task/principal/mandate binding is invalid",
+            )
+        ]
+
+    return _verify_mandate_scope(event, mandate, index)
+
+
+def _verify_mandate_scope(
+    event: Event, mandate: dict[str, Any], index: int
+) -> list[VerificationFailure]:
+    """Check that each executed action is inside its signed task mandate."""
+    payload = event.payload
+    tool = payload.get("tool")
+    outcome = payload.get("outcome")
+    decision = payload.get("decision")
+    violations: list[str] = []
+    malformed: list[str] = []
+
+    allowed_tools = mandate.get("allowed_tools")
+    if (
+        not isinstance(tool, str)
+        or not isinstance(allowed_tools, list)
+        or not allowed_tools
+        or not all(isinstance(name, str) and name for name in allowed_tools)
+    ):
+        malformed.append("tool scope is missing or malformed")
+    elif tool not in allowed_tools:
+        violations.append(f"tool {tool!r} is outside the signed mandate")
+
+    expires_at_us = mandate.get("expires_at_us")
+    if isinstance(expires_at_us, bool) or not isinstance(expires_at_us, int):
+        malformed.append("mandate expiry is malformed")
+    elif event.timestamp_us >= expires_at_us:
+        violations.append("event timestamp is at or after mandate expiry")
+
+    allowed_paths = mandate.get("allowed_paths")
+    if (
+        not isinstance(allowed_paths, list)
+        or not allowed_paths
+        or not all(isinstance(path, str) and path for path in allowed_paths)
+    ):
+        malformed.append("allowed_paths is malformed")
+    else:
+        paths = list(event.paths)
+        resources = payload.get("resources", [])
+        if not isinstance(resources, list):
+            malformed.append("resources is malformed")
+            resources = []
+        for resource in resources:
+            if not isinstance(resource, dict) or not isinstance(resource.get("kind"), str):
+                malformed.append("resource entry is malformed")
+                continue
+            if resource["kind"] != "path":
+                violations.append("task mandate cannot authorize non-path resources")
+            elif not isinstance(resource.get("name"), str):
+                malformed.append("path resource is malformed")
+            else:
+                paths.append(resource["name"])
+        if not paths:
+            malformed.append("action has no recorded path resource")
+        for path in paths:
+            candidate = path_match_key(path)
+            if not any(
+                candidate == path_match_key(allowed)
+                or candidate.startswith(path_match_key(allowed).rstrip("/") + "/")
+                for allowed in allowed_paths
+            ):
+                violations.append(f"path {path!r} is outside the signed mandate")
+
+    if not isinstance(decision, dict) or not isinstance(decision.get("allowed"), bool):
+        malformed.append("policy decision is missing or malformed")
+    elif not isinstance(outcome, str) or outcome not in ("executed", "denied", "failed"):
+        malformed.append(f"outcome {outcome!r} is unknown")
+    elif decision["allowed"] != (outcome != "denied"):
+        malformed.append("outcome conflicts with the recorded policy decision")
+
+    # An out-of-scope attempt is valid evidence only when its denied action is inspectable.
+    if not malformed and (not violations or outcome == "denied"):
+        return []
+    return [
+        VerificationFailure(
+            kind=FailureKind.MANDATE_SCOPE_VIOLATION,
+            index=index,
+            event_id=event.event_id,
+            sequence=event.sequence,
+            detail="; ".join([*malformed, *violations]),
+        )
+    ]
+
+
+def _verify_checkpoint_attestations(
+    event: Event, key_ring: PublicKeyRing, index: int
+) -> list[VerificationFailure]:
+    payload = event.payload
+    if "checkpoint_decisions" not in payload:
+        return []
+    decisions = payload["checkpoint_decisions"]
+    if not isinstance(decisions, list):
+        return [
+            VerificationFailure(
+                kind=FailureKind.REVIEWER_ATTESTATION_INVALID,
+                index=index,
+                event_id=event.event_id,
+                sequence=event.sequence,
+                detail="checkpoint_decisions is not a list",
+            )
+        ]
+
+    failures: list[VerificationFailure] = []
+    for decision in decisions:
+        if not isinstance(decision, dict):
+            failures.append(
+                VerificationFailure(
+                    kind=FailureKind.REVIEWER_ATTESTATION_INVALID,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail="checkpoint decision is not an object",
+                )
+            )
+            continue
+        if (
+            not isinstance(decision.get("approved"), bool)
+            or not isinstance(decision.get("reason"), str)
+            or not isinstance(decision.get("checkpoint"), dict)
+            or not isinstance(decision.get("resource"), dict)
+        ):
+            failures.append(
+                VerificationFailure(
+                    kind=FailureKind.REVIEWER_ATTESTATION_INVALID,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail="checkpoint decision has invalid fields",
+                )
+            )
+            continue
+        attestation = decision.get("attestation")
+        if attestation is None and not decision.get("approved"):
+            continue
+        if not isinstance(attestation, dict):
+            failures.append(
+                VerificationFailure(
+                    kind=FailureKind.REVIEWER_ATTESTATION_INVALID,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail="checkpoint approval has no reviewer attestation",
+                )
+            )
+            continue
+
+        reviewer_id = attestation.get("reviewer_id")
+        reviewer_key = (
+            key_ring.public_key_for(f"reviewer__{reviewer_id}")
+            if isinstance(reviewer_id, str)
+            else None
+        )
+        if reviewer_key is None:
+            failures.append(
+                VerificationFailure(
+                    kind=FailureKind.REVIEWER_UNKNOWN,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail=f"reviewer {reviewer_id!r} is not in the trusted key ring",
+                )
+            )
+            continue
+
+        try:
+            expected = checkpoint_statement(
+                agent_id=event.identity.agent_id,
+                task_id=event.identity.task_id,
+                run_id=event.identity.run_id,
+                principal_id=payload.get("principal_id"),
+                mandate_id=payload.get("mandate_id"),
+                tool=payload["tool"],
+                decision_id=payload["decision_id"],
+                timestamp_us=event.timestamp_us,
+                checkpoint=decision["checkpoint"],
+                resource=decision["resource"],
+                approved=decision["approved"],
+                reason=decision["reason"],
+            )
+            signature = attestation["signature"]
+            valid = (
+                payload["decision_id"] == event.event_id
+                and attestation.get("statement") == expected
+                and isinstance(signature, str)
+                and verify_statement(reviewer_key, signature, CHECKPOINT_DOMAIN, expected)
+                and decision.get("authenticated") is True
+            )
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            failures.append(
+                VerificationFailure(
+                    kind=FailureKind.REVIEWER_ATTESTATION_INVALID,
+                    index=index,
+                    event_id=event.event_id,
+                    sequence=event.sequence,
+                    detail="reviewer attestation signature or action binding is invalid",
+                )
+            )
+    return failures

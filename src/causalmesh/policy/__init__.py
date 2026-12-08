@@ -22,6 +22,7 @@ from causalmesh.policy.checkpoints import (
     CheckpointDecision,
     CheckpointHandler,
     ScriptedHandler,
+    SignedCheckpointHandler,
     evaluate_checkpoints,
 )
 from causalmesh.policy.contract import Checkpoint, Contract, ContractError, Role
@@ -47,6 +48,7 @@ __all__ = [
     "ResourceKind",
     "Role",
     "ScriptedHandler",
+    "SignedCheckpointHandler",
     "TerminalCheckpointHandler",
     "Verdict",
     "evaluate_checkpoints",

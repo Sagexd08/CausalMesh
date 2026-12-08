@@ -10,10 +10,13 @@ from __future__ import annotations
 import re
 import sys
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, TextIO
 
+from causalmesh.crypto.attestation import CHECKPOINT_DOMAIN, checkpoint_statement, sign_statement
+from causalmesh.crypto.keys import KeyPair
 from causalmesh.policy.contract import Checkpoint
 from causalmesh.policy.resource import Resource
 
@@ -22,6 +25,7 @@ __all__ = [
     "CheckpointDecision",
     "CheckpointHandler",
     "ScriptedHandler",
+    "SignedCheckpointHandler",
     "TerminalCheckpointHandler",
     "evaluate_checkpoints",
 ]
@@ -37,6 +41,8 @@ class CheckpointDecision:
     checkpoint: Checkpoint
     resource: Resource
     reason: str
+    attestation: dict[str, Any] | None = None
+    authenticated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +50,8 @@ class CheckpointDecision:
             "checkpoint": self.checkpoint.to_dict(),
             "reason": self.reason,
             "resource": self.resource.to_dict(),
+            "attestation": self.attestation,
+            "authenticated": self.authenticated,
         }
 
 
@@ -56,6 +64,27 @@ class CheckpointHandler(Protocol):
     def decide(
         self, *, agent_id: str, resource: Resource, checkpoint: Checkpoint, now_us: int
     ) -> tuple[bool, str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SignedCheckpointHandler:
+    """Attach a trusted signing identity to a checkpoint decision handler."""
+
+    handler: CheckpointHandler
+    signing_key: KeyPair
+
+    def decide(
+        self, *, agent_id: str, resource: Resource, checkpoint: Checkpoint, now_us: int
+    ) -> tuple[bool, str]:
+        return self.handler.decide(
+            agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
+        )
+
+    def attest(self, statement: Mapping[str, Any]) -> dict[str, str]:
+        return {
+            "reviewer_id": self.signing_key.actor_id,
+            "signature": sign_statement(self.signing_key, CHECKPOINT_DOMAIN, statement),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +301,7 @@ def evaluate_checkpoints(
     resource: Resource,
     handler: CheckpointHandler,
     now_us: int,
+    attestation_context: Mapping[str, Any] | None = None,
 ) -> CheckpointDecision | None:
     """The first checkpoint that matches this resource, decided by `handler`.
 
@@ -287,8 +317,37 @@ def evaluate_checkpoints(
         approved, reason = handler.decide(
             agent_id=agent_id, resource=resource, checkpoint=checkpoint, now_us=now_us
         )
+        if not isinstance(approved, bool) or not isinstance(reason, str):
+            return CheckpointDecision(
+                approved=False,
+                checkpoint=checkpoint,
+                resource=resource,
+                reason="checkpoint handler returned an invalid decision",
+            )
+        statement = checkpoint_statement(
+            agent_id=agent_id,
+            task_id=str((attestation_context or {}).get("task_id", "")),
+            run_id=str((attestation_context or {}).get("run_id", "")),
+            principal_id=(attestation_context or {}).get("principal_id"),
+            mandate_id=(attestation_context or {}).get("mandate_id"),
+            tool=str((attestation_context or {}).get("tool", "")),
+            decision_id=str((attestation_context or {}).get("decision_id", "")),
+            timestamp_us=now_us,
+            checkpoint=checkpoint.to_dict(),
+            resource=resource.to_dict(),
+            approved=approved,
+            reason=reason,
+        )
+        attest = getattr(handler, "attest", None)
+        attestation = None
+        if callable(attest):
+            attestation = {"statement": statement, **attest(statement)}
         return CheckpointDecision(
-            approved=approved, checkpoint=checkpoint, resource=resource, reason=reason
+            approved=approved,
+            checkpoint=checkpoint,
+            resource=resource,
+            reason=reason,
+            attestation=attestation,
         )
     return None
 
