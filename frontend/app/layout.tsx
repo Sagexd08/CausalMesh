@@ -20,7 +20,7 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL('https://causalmesh.vercel.app'),
+  metadataBase: new URL('https://causalmesh.netlify.app'),
   title: 'CausalMesh — Coordination you can prove',
   description:
     'Task-scoped policy gates and verifiable evidence for coding-agent tool calls.',
