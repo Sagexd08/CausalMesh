@@ -10,6 +10,14 @@ inside it is in the commit log, and what is deliberately absent is in
 
 ## [Unreleased]
 
+### Changed
+
+- **The website deploys to Netlify only.** `vercel.json` and every Vercel reference in the
+  build, the site metadata (`metadataBase` now follows Netlify's `URL`, defaulting to
+  `https://causalmesh.netlify.app`), the ignore files and the docs are gone; the stale
+  `frontend/pnpm-lock.yaml` that still pinned the Vercel CLI was regenerated.
+  `frontend/netlify.toml` pins Node 22 and installs the optional native bindings.
+
 ### Security
 
 - **Accounts: shared context, separate credentials and usage** (`docs/accounts.md`). On a

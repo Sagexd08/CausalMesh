@@ -12,7 +12,7 @@ before you rely on it.
 |---|---|---|
 | **The `causalmesh` package, 0.1.0, Pre-Alpha** | the SDK, the gate, `serve`, `verify`, the CLI | `pip install causalmesh` |
 | **The experiment harness** | the repository only | `git clone`. The wheel carries no `fixtures/` or `tasks/`, on purpose (`MANIFEST.in`); `causalmesh quickstart` says so and points at the clone. |
-| **The site** | `/` and `/docs` | `causalmesh.vercel.app` |
+| **The site** | `/` and `/docs` | `causalmesh.netlify.app` |
 | **The repository** | public, MIT | `github.com/Sagexd08/CausalMesh` |
 
 What the launch may claim: the substrate is built and tested, and a refusal is
@@ -25,14 +25,14 @@ agent and no hosted model has driven anything (`AGENTS.md`, `docs/backlog.md`).
 | # | Item | Status | Check / action |
 |---|---|---|---|
 | 1 | **The gate is green on the commit you tag** | *Fixed today, final run pending.* `main` failed mypy (4 errors in `gateway/gateway.py`) and one test could not be collected here (`tests.integration` resolved to another installed package's `tests`). Both fixed. | `python scripts/check.py` on the exact commit. Record the pass count here: **___ passed** |
-| 2 | **Decide the git history before the repo goes public** | **Your decision.** Three commits (`54cd3f4`, `743a69e`, `9d258f6`) hold a contributor's hostname and OS username in `data/manifests/pilot_landing.manifest.json`. The current tree is clean. Details: `docs/backlog.md`, "The pilot manifest named a person's host and username". | Rewriting (`git filter-repo`) changes every later hash and breaks every clone and open branch, including Rohit's and Debojyoti's, and Vercel's deploy history. It is cheapest *now*, while the repo is private. Not rewriting is a legitimate choice if you accept those strings being public forever. Make the choice before step 3, because making the repo public is the point of no return. |
+| 2 | **Decide the git history before the repo goes public** | **Your decision.** Three commits (`54cd3f4`, `743a69e`, `9d258f6`) hold a contributor's hostname and OS username in `data/manifests/pilot_landing.manifest.json`. The current tree is clean. Details: `docs/backlog.md`, "The pilot manifest named a person's host and username". | Rewriting (`git filter-repo`) changes every later hash and breaks every clone and open branch, including Rohit's and Debojyoti's, and the host's deploy history. It is cheapest *now*, while the repo is private. Not rewriting is a legitimate choice if you accept those strings being public forever. Make the choice before step 3, because making the repo public is the point of no return. |
 | 3 | **The repo is public** | **It is private today** (`gh repo view`). Until it is public, the site's links, `pyproject.toml`'s URLs, the `quickstart` hint (`git clone ...`) and the launch post all 404 for everyone else. | `gh repo edit Sagexd08/CausalMesh --visibility public --accept-visibility-change-consequences` after #2. Then add topics and the description. |
 | 4 | **Secrets** | Clear on the checks run today: every added line in all history was scanned for key, token and private-key patterns; the only matches are deliberate fake values in tests. `.env.example` is the only env file tracked. | For a second opinion before going public, run `gitleaks detect` or `trufflehog git file://.`; neither is installed here. |
 | 5 | **PyPI name and token** | `causalmesh` is **free** on PyPI (404 on 2026-10-07; re-check). No token exists in this environment. | Create the project's API token at pypi.org. `.github/workflows/publish.yml` will **not** run: Actions have been disabled by a billing failure since 2026-09-28. Publish by hand (see the runbook). |
 | 6 | **The built artifacts are sound** | Built from current `main`: `causalmesh-0.1.0.tar.gz` and `-py3-none-any.whl`, **`twine check` PASSED on both**. A clean venv installs the wheel with `[server]`; `causalmesh --version` prints 0.1.0; `quickstart` explains the harness needs a checkout; `serve --dev` answers `/healthz` 200 and `/v1/tools` 200. | Repeat on the tagged commit. Install from **TestPyPI** in a clean venv before the real upload. |
 | 7 | **Version and changelog** | `__version__` is `0.1.0` (single-sourced). `CHANGELOG.md` still says `## [Unreleased]`. | Rename it `## [0.1.0] - 2026-10-09` and add a fresh empty `[Unreleased]`. |
 | 8 | **The launch post is true** | **Stale.** `docs/launch-post.md` says "865 tests", "~40% built" and "Next week: the CLI". The CLI exists. | Replace posts 13 and 14 and the "Notes on claims" with current, checkable numbers (see below). Do not post a number that is not in the notes. |
-| 9 | **The site deploys from the final commit** | Production is READY on `19d6507` (deployment `dpl_2E6m...`). It must be redeployed from the commit you tag. The site **cannot be built on this Windows machine** (Application Control blocks `yuku-analyzer`), so the proof is Vercel's own build or a Linux container. | Push to `main`, confirm the Vercel build is READY, then load `/`, `/docs`, `/docs/limitations`, `/docs/quickstart`. Run the checklist's copy audit below. |
+| 9 | **The site deploys from the final commit** | The site deploys to Netlify from `main` (`frontend/netlify.toml`); Vercel is no longer used. It must be redeployed from the commit you tag. The site **cannot be built on a Windows machine with Application Control** (it blocks `yuku-analyzer`), so the proof is Netlify's own build or a Linux container. | Push to `main`, confirm the Netlify production deploy is published, then load `/`, `/docs`, `/docs/limitations`, `/docs/quickstart`. Run the checklist's copy audit below. |
 
 ### Copy audit for the site and README (do before pushing)
 
@@ -117,7 +117,7 @@ python -m twine upload dist/*
 pip install causalmesh==0.1.0                              # from a clean venv, one more time
 
 # 6. confirm the site, then post
-#    https://causalmesh.vercel.app  -> /, /docs, /docs/quickstart, /docs/limitations
+#    https://causalmesh.netlify.app  -> /, /docs, /docs/quickstart, /docs/limitations
 ```
 
 A PyPI release cannot be replaced, only yanked: a wrong 0.1.0 means shipping 0.1.1.

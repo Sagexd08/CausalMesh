@@ -454,30 +454,28 @@ frontend/     the website: landing page and documentation (Next.js)
 | [`docs/tasks.md`](docs/tasks.md) | Task definitions and the §37 sensitivity gate |
 | [`docs/backlog.md`](docs/backlog.md) | Every known gap, with its reason |
 
-## Vercel deployment
+## Website deployment (Netlify)
 
 The website is a single Next.js application in [`frontend/`](frontend/): the
-landing page is served at `/` and the documentation at `/docs`. Import the
-repository with the **root directory left as `.`**; the root
-[`vercel.json`](vercel.json) points Vercel at that app.
+landing page is served at `/` and the documentation at `/docs`. It deploys to
+Netlify from [`frontend/netlify.toml`](frontend/netlify.toml): the build runs
+from the repository root (`npm run build`, which builds the `frontend`
+workspace), and Netlify's Next.js runtime serves the result. Every push to
+`main` deploys production at https://causalmesh.netlify.app, and every pull
+request gets a deploy preview.
 
-Vercel detects the framework by looking for `next` in the *root*
-`package.json`, which in a workspace layout is not where the dependency
-actually lives. It is declared in both: the real one in `frontend/`, and a
-matching entry at the root so detection succeeds. Keep the two versions in
-step — a stale root entry makes Vercel resolve a version the app does not
-use.
+Netlify detects Next.js from the *root* `package.json`, which in a workspace
+layout is not where the dependency actually lives. It is declared in both:
+the real one in `frontend/`, and a matching entry at the root so detection
+succeeds. Keep the two versions in step.
 
 ```bash
 npm install
-npm run dev      # http://localhost:3000 — landing at /, docs at /docs
+npm run dev      # http://localhost:3000 - landing at /, docs at /docs
 npm run build
 ```
 
-The landing page and the docs were previously two separate applications
-stitched together by Vercel routing rules. They are now one build, which is
-why no route configuration is needed to move between them. Use Node.js 20 or
-newer.
+Use Node.js 20 or newer (Netlify builds on 22, pinned in `netlify.toml`).
 
 ## Requirements
 

@@ -51,7 +51,7 @@ The portal from the site's hero, slow push-in, with the hero line verbatim:
 "The Next Layer of Intelligence". Cut to near-black: the two-bar mark
 assembles on the strongest late cue, the name settles, then
 **"Gate the next action."** (the site's closing CTA) and
-`causalmesh.vercel.app`. Hold.
+`causalmesh.netlify.app`. Hold.
 
 ## User flow worth showing
 
@@ -202,7 +202,7 @@ Transition mood: soft. It fades to near-black.
 ### Scene 7: Mark (27.00-30.00s)
 Near-black. The two slanted bars of the mark slide in from opposite sides and
 lock on the 27.30s strong cue. "CausalMesh" settles below it, then
-"Gate the next action." and `Get Started · causalmesh.vercel.app`, with the
+"Gate the next action." and `Get Started · causalmesh.netlify.app`, with the
 site's own line: `Releasing soon under the MIT licence.` The final ~1.3s hold
 is almost still.
 Audio intent: resolve.

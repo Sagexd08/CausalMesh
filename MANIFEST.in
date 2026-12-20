@@ -24,6 +24,6 @@ prune experiments
 prune configs
 prune node_modules
 prune .github
-exclude package.json package-lock.json vercel.json
+exclude package.json package-lock.json
 global-exclude __pycache__ *.py[cod] *.so .DS_Store *.key *.pem .env
 prune docs/superpowers

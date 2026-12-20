@@ -131,7 +131,6 @@ artifact.html
 
 # Hosting/provider state is generated per developer or deployment and must
 # never carry credentials or project-specific links into the repository.
-.vercel/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -171,3 +170,6 @@ brag-output-*/
 # Rendered media is not tracked (stripped from history 2026-10-12; composition sources stay).
 videos/**/*.mp4
 videos/**/*.mp3
+
+# Netlify local state
+.netlify/
