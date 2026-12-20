@@ -42,7 +42,7 @@ class ContractProtocol:
             contract,
             run_id=context.config.claims.run_id,
             enforcing=contract.arm == "C3",
-            registry=context.registry,
+            registry=context.registry or context.remote_claims,  # type: ignore[arg-type]
         )
         now_us = context.clock_us()
         for path in writes:
@@ -55,7 +55,12 @@ class ContractProtocol:
                 agent_id=call.agent_id, resource=Resource.path(name), now_us=now_us
             )
             if verdict.refused:
-                if verdict.rule == "claim" and context.registry is not None:
+                if verdict.rule == "claim" and context.remote_claims is not None:
+                    # The coordinator records it, on its own clock.
+                    context.remote_claims.may_write(
+                        path=name, agent_id=call.agent_id, record_denial=True
+                    )
+                elif verdict.rule == "claim" and context.registry is not None:
                     holder = context.registry.check(
                         path=name, run_id=context.config.claims.run_id, now_us=now_us
                     )

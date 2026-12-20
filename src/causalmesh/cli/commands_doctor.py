@@ -140,6 +140,29 @@ def _unbuilt_check() -> Check:
     return Check("coverage", "WARN", f"not built: {', '.join(unbuilt)}", hint)
 
 
+def _checkout_check(root: Path | None) -> Check:
+    """Which `causalmesh` this interpreter imports, and whether it is this repository's.
+
+    An editable install can point at another worktree; ad-hoc scripts then run
+    stale code with no visible sign (backlog "Ad-hoc scripts can import the
+    wrong checkout").
+    """
+    import causalmesh
+
+    imported = Path(causalmesh.__file__).resolve().parent
+    if root is None:
+        return Check("imported package", "PASS", str(imported))
+    expected = (root / "src" / "causalmesh").resolve()
+    if not expected.is_dir() or imported == expected:
+        return Check("imported package", "PASS", str(imported))
+    return Check(
+        "imported package",
+        "WARN",
+        f"{imported} (not this repository's {expected})",
+        "pip install -e . from this repository, or run with PYTHONPATH=src.",
+    )
+
+
 def doctor_command(
     root_option: Annotated[
         Path | None,
@@ -153,6 +176,7 @@ def doctor_command(
     checks = [
         _python_check(),
         _root_check(root),
+        _checkout_check(root),
         _dependency_check(
             "cryptography",
             label="cryptography",

@@ -131,6 +131,10 @@ def agent_environment(
             + "; it is never started on the operator's login"
         )
 
+    if creds.claims_token_env:
+        token = inherited.get(creds.claims_token_env, "").strip()
+        if token:
+            env["CAUSALMESH_CLAIMS_TOKEN"] = token
     env["CAUSALMESH_AGENT_ID"] = agent_id
     env["CAUSALMESH_ACCOUNT_ID"] = account.account_id
     return env

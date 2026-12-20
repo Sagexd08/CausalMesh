@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from causalmesh.accounts import AccountBook
     from causalmesh.claims import ClaimRegistry
+    from causalmesh.claims.remote import RemoteClaimRegistry
     from causalmesh.enforcement.config import EnforcementConfig
     from causalmesh.policy import Contract
 
@@ -98,6 +99,7 @@ class EnforcementContext:
     contract: Contract | None = None
     accounts: AccountBook | None = None
     registry: ClaimRegistry | None = None
+    remote_claims: RemoteClaimRegistry | None = None
     environ: Mapping[str, str] = field(default_factory=dict)
     clock_us: Callable[[], int] = field(default_factory=lambda: lambda: time.time_ns() // 1000)
 

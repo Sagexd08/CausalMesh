@@ -40,12 +40,20 @@ def build_context(
         from causalmesh.claims import ClaimRegistry
 
         registry = ClaimRegistry(config.claims.database)
+    remote = None
+    if config.claims.url is not None:
+        from causalmesh.claims.remote import RemoteClaimRegistry
+
+        remote = RemoteClaimRegistry(
+            config.claims.url, token=env.get("CAUSALMESH_CLAIMS_TOKEN", "")
+        )
     context = EnforcementContext(
         root=config.boundary.root,
         config=config,
         contract=contract,
         accounts=accounts,
         registry=registry,
+        remote_claims=remote,
         environ=env,
     )
     return context, EnforcementLayer.from_names(config.protocols)

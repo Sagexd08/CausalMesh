@@ -88,6 +88,8 @@ class AccountCredentials:
     # Provider keys handed to an agent CLI under the name the CLI reads.
     anthropic_api_key_env: str | None = None
     openai_api_key_env: str | None = None
+    # This account's token for the claims coordinator (`serve --claims-db`).
+    claims_token_env: str | None = None
 
     def sources(self) -> list[tuple[str, str]]:
         """Each credential source as `(kind, normalised identity)`, for the uniqueness check."""
@@ -96,6 +98,7 @@ class AccountCredentials:
             self.upstream_api_key_env,
             self.anthropic_api_key_env,
             self.openai_api_key_env,
+            self.claims_token_env,
         ):
             if name:
                 out.append(("environment variable", name))
@@ -113,6 +116,7 @@ class AccountCredentials:
             "home",
             "anthropic_api_key_env",
             "openai_api_key_env",
+            "claims_token_env",
         ):
             value = getattr(self, key)
             if value is not None:
@@ -269,6 +273,7 @@ _CREDENTIAL_KEYS = {
     "home",
     "anthropic_api_key_env",
     "openai_api_key_env",
+    "claims_token_env",
 }
 _LIMIT_KEYS = {"requests_per_day", "tokens_per_day", "usd_per_day"}
 

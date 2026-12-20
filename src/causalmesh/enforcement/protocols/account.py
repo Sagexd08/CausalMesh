@@ -142,6 +142,7 @@ class AccountBoundaryProtocol:
                 a.credentials.upstream_api_key_env,
                 a.credentials.anthropic_api_key_env,
                 a.credentials.openai_api_key_env,
+                a.credentials.claims_token_env,
             )
             if name
         }

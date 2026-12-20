@@ -101,6 +101,19 @@ def serve_command(
             "the chain and claims, never a credential. Replaces --upstream-api-key.",
         ),
     ] = None,
+    claims_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--claims-db",
+            help="Serve this lease registry at /v1/claims, for agents on several machines.",
+        ),
+    ] = None,
+    claims_run_id: Annotated[
+        str,
+        typer.Option(
+            "--claims-run-id", help="Lease namespace (matches enforcement.claims.run_id)."
+        ),
+    ] = "shared",
     usage_db: Annotated[
         Path | None,
         typer.Option(
@@ -531,6 +544,11 @@ def serve_command(
     tokens = {api_token} if api_token else None
     account_book = None
     usage_meter = None
+    claims_registry = None
+    if claims_db is not None:
+        from causalmesh.claims import ClaimRegistry
+
+        claims_registry = ClaimRegistry(claims_db)
     if accounts_file is not None:
         from causalmesh.accounts import AccountBook, AccountError, UsageMeter
 
@@ -556,6 +574,8 @@ def serve_command(
             rate_limit_per_minute=rate_limit,
             accounts=account_book,
             usage=usage_meter,
+            claims_registry=claims_registry,
+            claims_run_id=claims_run_id,
         )
     except ValueError as exc:
         mesh.close()

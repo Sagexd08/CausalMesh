@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 
 from causalmesh import __version__
 from causalmesh.accounts import AccountBook, AccountError, UsageMeter, tokens_from_completion
+from causalmesh.claims import ClaimRegistry
 from causalmesh.events.schema import EventIdentity, EventType
 from causalmesh.gateway.tool import is_async_callable
 from causalmesh.policy.checkpoints import AutoDenyHandler, SignedCheckpointHandler
@@ -152,6 +153,8 @@ def create_app(
     clock: Callable[[], float] = time.time,
     accounts: AccountBook | None = None,
     usage: UsageMeter | None = None,
+    claims_registry: ClaimRegistry | None = None,
+    claims_run_id: str = "shared",
 ) -> FastAPI:
     """Application factory.
 
@@ -181,6 +184,8 @@ def create_app(
         from a token bound to an agent, so a caller cannot name another
         person's agent to spend their account.
     usage: the per-account usage meter; one in memory is made when omitted.
+    claims_registry: serve leases at `/v1/claims` so agents on several
+        machines share one registry (`server/claims_api.py`).
     max_body_bytes: requests larger than this are refused with 413.
     rate_limit_per_minute: when set, at most this many requests a minute per
         credential, in this process, with 429 and `Retry-After` beyond it.
@@ -297,6 +302,17 @@ def create_app(
     app.state.runtime_instance_id = runtime_instance_id
     app.state.accounts = accounts
     app.state.usage = usage
+    if claims_registry is not None:
+        from .claims_api import make_claims_router
+
+        app.include_router(
+            make_claims_router(
+                claims_registry,
+                run_id=claims_run_id,
+                auth_dep=auth_dep,
+                known_agents=set(mesh.agents),
+            )
+        )
 
     # `CausalMesh` is not thread-safe: the relay's chain head, the gate's
     # verdict list and the event counter are plain state, and a call reads

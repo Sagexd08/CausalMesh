@@ -27,6 +27,13 @@ inside it is in the commit log, and what is deliberately absent is in
 
 ### Added
 
+- **A lease coordinator for agents on several machines.** `serve --claims-db PATH` serves the
+  claim registry at `/v1/claims` behind the server's authentication and clock;
+  `enforcement.claims.url` (token in `CAUSALMESH_CLAIMS_TOKEN`, or an account's
+  `claims_token_env`) points the hook at it, and `causalmesh.claims.remote.RemoteClaimRegistry`
+  points any `Gate` at it. An unreachable coordinator refuses. `causalmesh doctor` now reports
+  which checkout of `causalmesh` is imported.
+
 - **The enforcement layer and the native Claude Code hook** (`docs/enforcement.md`). Three
   built-in protocols run on every tool call: `account-boundary` (an agent acts only as its own
   account and never reads, names or switches to another account's Claude login or key),
