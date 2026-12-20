@@ -33,6 +33,23 @@ A refused call never reaches the handler, and the refusal is signed evidence tha
 `causalmesh verify` checks offline. The full local journey, with no key and no model,
 is [`examples/cli_demo/`](examples/cli_demo/README.md).
 
+### A team on one host
+
+Agents share context (the contract, the chain, the leases), never a person's
+Claude login or usage limits:
+
+```bash
+causalmesh accounts check                              # causalmesh.accounts.yaml: who pays for which agent
+causalmesh accounts exec rohit --agent lead -- claude  # start a session on rohit's own login only
+causalmesh serve --accounts causalmesh.accounts.yaml   # each chat call on its own account's key and limits
+```
+
+Wire `causalmesh hook claude-code` as the PreToolUse hook for every tool and
+the enforcement layer (account boundary, execution boundary, contract and
+shared leases) checks each call before it runs. See
+[`docs/accounts.md`](docs/accounts.md) and
+[`docs/enforcement.md`](docs/enforcement.md).
+
 The experiment harness (four arms, the task suite, `experiment run`) is not in the
 wheel: `git clone` the repository for it. **Pre-alpha.** Every run so far used a
 deterministic mock agent; nothing here has been run against a hosted model, so nothing
