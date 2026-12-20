@@ -10,13 +10,14 @@ Status: describes the registry as implemented (Step 4 of `docs/PLAN.md`).
 The write gate in the tool layer consults it through the claim rule
 (`Gate._rule_claim`, `src/causalmesh/policy/gate.py:373-397`), but only when
 the `Gate` is built with a `ClaimRegistry`. The SDK does so when the session
-is given `claims=` (`src/causalmesh/sdk/mesh.py:770`); `causalmesh policy
-check --stdin`, and so the Claude Code example hook, builds its `Gate`
-without one (`src/causalmesh/cli/commands_policy.py:179`), so that path
-refuses on declared ownership only. What is and is not built around leases
-(fencing, heartbeat, atomic multi-path acquire, cross-machine) is tracked in
-`docs/backlog.md` under "Claim enforcement: what the audit of 2026-10-12
-found missing"; the status of each claim made for this mechanism is in
+is given `claims=` (`src/causalmesh/sdk/mesh.py:770`); The native hook,
+`causalmesh hook claude-code`, does so when the contract names
+`enforcement.claims.database` or `enforcement.claims.url`; the legacy `causalmesh policy
+check --stdin` adapter builds its `Gate` without one
+(`src/causalmesh/cli/commands_policy.py:179`) and refuses on declared
+ownership only. Fencing, renewal, atomic multi-path acquire and the
+cross-machine coordinator were built on 2026-12-20 (below, and
+`docs/backlog.md` "Status updates of 2026-12-20"); the status of each claim made for this mechanism is in
 `docs/claims-ledger.md`.
 
 ## The invariant
@@ -162,6 +163,25 @@ it, so it has been removed rather than left to read like behaviour.)
   `./`, so a lease the runner takes on `src/a.py` and the gate's question
   about `path:src/a.py` are the same key. Denials now record the bare path.
 
+## Agents on several machines (built 2026-12-20)
+
+`causalmesh serve --claims-db .causalmesh/claims.sqlite` serves the registry
+at `/v1/claims` with the server's authentication: a token bound to an agent
+takes, renews and releases leases only as that agent. Point every machine's
+hook at it:
+
+```yaml
+enforcement:
+  claims:
+    url: https://coordinator.internal:8420   # the token comes from CAUSALMESH_CLAIMS_TOKEN
+```
+
+Expiry is judged on the coordinator's clock, so skewed client clocks do not
+matter, and an unreachable coordinator refuses the write rather than
+assuming the path is free. With accounts, each account names its own token
+(`credentials.claims_token_env`), which `accounts exec` exports as
+`CAUSALMESH_CLAIMS_TOKEN`. The coordinator is one process: not replicated.
+
 ## What this does not do
 
 - **No queueing or fairness.** A denied agent is told who holds the path and
@@ -176,5 +196,3 @@ it, so it has been removed rather than left to read like behaviour.)
   transaction.
 - **No deadlock detection.** Leases expire, which bounds any wait, but a
   cyclic wait among agents is not detected as such.
-- **No cross-machine coordination.** SQLite serializes within one filesystem.
-  Distributed operation is out of scope for this slice.

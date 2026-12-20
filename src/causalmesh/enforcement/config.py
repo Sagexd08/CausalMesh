@@ -14,6 +14,8 @@ enforcement:
   claims:
     database: .causalmesh/claims.sqlite   # the shared lease registry; absent = no lease checks
     run_id: shared
+    # url: https://coordinator:8420       # instead of database: leases on another machine
+
 ```
 
 Every key is optional. An unknown key or value is an error, not a default.
@@ -60,6 +62,9 @@ class BoundaryConfig:
 class ClaimsConfig:
     database: Path | None = None
     run_id: str = "shared"
+    # A coordinator (`serve --claims-db`) for agents on several machines.
+    # Its token comes from CAUSALMESH_CLAIMS_TOKEN, never from the contract.
+    url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,13 +151,23 @@ class EnforcementConfig:
         c = raw.get("claims") or {}
         if not isinstance(c, Mapping):
             raise EnforcementConfigError("enforcement.claims must be a mapping")
-        unknown = set(c) - {"database", "run_id"}
+        unknown = set(c) - {"database", "run_id", "url"}
         if unknown:
             raise EnforcementConfigError(f"unknown key(s) in enforcement.claims: {sorted(unknown)}")
         run_id = c.get("run_id", "shared")
         if not isinstance(run_id, str) or not run_id.strip():
             raise EnforcementConfigError("enforcement.claims.run_id must be a non-empty string")
+        url = c.get("url")
+        if url is not None and (
+            not isinstance(url, str) or not url.startswith(("http://", "https://"))
+        ):
+            raise EnforcementConfigError("enforcement.claims.url must be an http(s) URL")
+        if url and c.get("database"):
+            raise EnforcementConfigError(
+                "enforcement.claims names both a database and a url; one registry, one place"
+            )
         claims = ClaimsConfig(
+            url=url,
             database=_path(c["database"], "enforcement.claims.database")
             if c.get("database")
             else None,

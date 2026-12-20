@@ -1551,7 +1551,9 @@ entry it updates.
 - **(f) "The runner discards `ClaimOutcome`": fixed.** A refused lease fails the run before any agent acts, with the refusal in `RunResult.error` (`tests/integration/test_runner_lease_refusal.py`).
 - **(h) native hook:** needs no `jq`; every bad input, a missing contract and a broken configuration print a `deny` with a reason and exit 0 (`tests/integration/test_native_hook.py`).
 - **(j) "The hook gives every session the same identity": fixed for the native hook.** The agent id comes from `CAUSALMESH_AGENT_ID` (set by `causalmesh accounts exec` or the operator) or `--agent`, never from the tool input; with an accounts file in force a session without one is refused. `test_native_hook.py::test_two_sessions_are_two_agents`.
-- **Still open from that audit:** (g) no recorded run of a real `claude` session (needs a real login and spend), and (i) no cross-machine coordinator (the registry is SQLite on one filesystem).
+- **(i) "No cross-machine coordinator": built.** `serve --claims-db PATH` serves the registry at `/v1/claims` (acquire, renew, release, check, list) behind the server's own authentication, on the server's clock; `enforcement.claims.url` points the hook, and `RemoteClaimRegistry` points any `Gate`, at it. An unreachable coordinator refuses the write. The acceptance test as written: `tests/server/test_claims_coordinator.py::test_a_partitioned_holders_stale_fence_is_refused`, over a real socket. One coordinator process is a single point of failure; it is not replicated.
+- **"Ad-hoc scripts can import the wrong checkout": surfaced.** `causalmesh doctor` reports which `causalmesh` the interpreter imports and warns when it is not this repository's.
+- **Still open from that audit:** (g) no recorded run of a real `claude` session. It needs a real Claude login and spends money, so it is the operator's to run.
 
 ### Accounts are enforced by CausalMesh, not by the operating system
 
