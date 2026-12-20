@@ -19,7 +19,7 @@
   "engines": {
     "node": ">=20"
   },
-  "//": "Netlify builds from the repository root (frontend/netlify.toml, base \".\") and detects Next.js from this package.json. The real dependency lives in frontend/; these are declared here so detection succeeds from the root. Keep the versions in step with frontend/package.json.",
+  "//": "Netlify builds from the repository root (netlify.toml) and detects Next.js from this package.json. The real dependency lives in frontend/; these are declared here so detection succeeds from the root. Keep the versions in step with frontend/package.json.",
   "dependencies": {
     "next": "16.5.1",
     "react": "^19.2.8",

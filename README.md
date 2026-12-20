@@ -458,7 +458,7 @@ frontend/     the website: landing page and documentation (Next.js)
 
 The website is a single Next.js application in [`frontend/`](frontend/): the
 landing page is served at `/` and the documentation at `/docs`. It deploys to
-Netlify from [`frontend/netlify.toml`](frontend/netlify.toml): the build runs
+Netlify from [`netlify.toml`](netlify.toml): the build runs
 from the repository root (`npm run build`, which builds the `frontend`
 workspace), and Netlify's Next.js runtime serves the result. Every push to
 `main` deploys production at https://causalmesh.netlify.app, and every pull

@@ -1,0 +1,20 @@
+# Netlify deploy for the website (landing at /, docs at /docs).
+#
+# This file must live at the repository root: the Netlify project builds from
+# the root, and a netlify.toml anywhere else is not read (the deploys then
+# reported "No build steps found" and published nothing, so every path 404'd).
+# `npm run build` builds the `frontend` workspace; Netlify's Next.js runtime
+# serves `frontend/.next`. Production deploys from `main`; every pull request
+# gets a deploy preview.
+[build]
+command = "npm run build"
+publish = "frontend/.next"
+
+[build.environment]
+NODE_VERSION = "22"
+# Linux native bindings (SWC, lightningcss, tailwind oxide) are optional
+# dependencies; without them `next build` fails on Netlify's Linux image.
+NPM_FLAGS = "--include=optional"
+
+[[plugins]]
+package = "@netlify/plugin-nextjs"

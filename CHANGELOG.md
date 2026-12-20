@@ -16,7 +16,7 @@ inside it is in the commit log, and what is deliberately absent is in
   build, the site metadata (`metadataBase` now follows Netlify's `URL`, defaulting to
   `https://causalmesh.netlify.app`), the ignore files and the docs are gone; the stale
   `frontend/pnpm-lock.yaml` that still pinned the Vercel CLI was regenerated.
-  `frontend/netlify.toml` pins Node 22 and installs the optional native bindings.
+  `netlify.toml` (now at the repository root, where Netlify reads it) pins Node 22 and installs the optional native bindings.
 
 ### Security
 
