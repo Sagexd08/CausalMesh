@@ -164,6 +164,10 @@ class RunResult:
         return record
 
 
+class _LeaseRefusedError(Exception):
+    """A lease the task's ownership needs was refused; the run does not start."""
+
+
 def _make_channel(
     arm: str,
     agent_id: str,
@@ -333,10 +337,12 @@ async def execute_task(
             tick_us=config.tick_us,
         )
 
+    error: str | None = None
     if claims is not None:
+        refused: list[str] = []
         for agent_id in agent_ids:
             for index, path in enumerate(sorted(task.role_for(agent_id).owns)):
-                claims.acquire(
+                outcome = claims.acquire(
                     claim_id=f"{config.run_id}_{agent_id}_{index}",
                     path=path,
                     agent_id=agent_id,
@@ -344,10 +350,17 @@ async def execute_task(
                     now_us=config.base_time_us,
                     duration_us=config.lease_us,
                 )
+                # Backlog (f): the outcome used to be discarded, so an agent
+                # whose lease was refused ran as though it were protected.
+                if not outcome.granted:
+                    refused.append(f"{agent_id}: {outcome.reason}")
+        if refused:
+            error = "lease refused before the run, so no agent acted: " + "; ".join(refused)
 
-    error: str | None = None
     interrupted = False
     try:
+        if error is not None:
+            raise _LeaseRefusedError(error)
         for agent in agents.values():
             await agent.initialize()
 
@@ -372,6 +385,8 @@ async def execute_task(
         current = asyncio.current_task()
         if current is not None:
             current.uncancel()
+        summaries = {agent_id: agent.summary() for agent_id, agent in agents.items()}
+    except _LeaseRefusedError:
         summaries = {agent_id: agent.summary() for agent_id, agent in agents.items()}
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"

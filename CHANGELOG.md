@@ -27,6 +27,23 @@ inside it is in the commit log, and what is deliberately absent is in
 
 ### Added
 
+- **The enforcement layer and the native Claude Code hook** (`docs/enforcement.md`). Three
+  built-in protocols run on every tool call: `account-boundary` (an agent acts only as its own
+  account and never reads, names or switches to another account's Claude login or key),
+  `execution-boundary` (writes stay inside the workspace root after `..` and symlinks;
+  protected files; dangerous, unparsable, network or opaque shell commands refused by
+  configuration) and `contract` (ownership, contested paths and the shared claim registry for
+  every write, shell writes included). Further protocols are added through
+  `register_protocol` or the `causalmesh.protocols` entry-point group and switched on by name
+  in the new `enforcement:` section of `causalmesh.yaml`. `causalmesh hook claude-code` gates
+  every Claude Code tool, takes the agent id from `CAUSALMESH_AGENT_ID`, needs no `jq`, prints
+  nothing on allow so Claude Code's own permission prompts stay in charge, and refuses on any
+  internal failure.
+- **Claim registry hardening.** Fencing tokens (`Claim.fence`, `may_write(fence=)`),
+  all-or-nothing `acquire_many`, `LeaseKeeper` for automatic renewal, one key per file
+  (`path:` prefix stripped), and `causalmesh claims acquire|renew|release|list`. The runner
+  now fails a run whose lease was refused instead of ignoring it.
+
 - **`causalmesh report`, and the inference primitives under it.** Per-arm counts with Wilson
   intervals, and the four planned contrasts with Newcombe intervals, Fisher exact p-values, a
   Holm adjustment and (only when `--margin` is given) an interval-based equivalence verdict.

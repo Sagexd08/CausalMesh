@@ -8,6 +8,7 @@ consults it.
 
 from __future__ import annotations
 
+from .keeper import LeaseKeeper
 from .registry import (
     Claim,
     ClaimDeniedError,
@@ -24,4 +25,5 @@ __all__ = [
     "ClaimOutcome",
     "ClaimRegistry",
     "ClaimStatus",
+    "LeaseKeeper",
 ]

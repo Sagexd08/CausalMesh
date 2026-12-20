@@ -19,7 +19,9 @@ from causalmesh import __version__
 from causalmesh.cli import (
     commands_accounts,
     commands_audit,
+    commands_claims,
     commands_experiment,
+    commands_hook,
     commands_policy,
     commands_serve,
     commands_task,
@@ -92,6 +94,8 @@ app.command(
 app.add_typer(commands_policy.app, name="policy")
 app.add_typer(commands_serve.app, name="serve")
 app.add_typer(commands_accounts.app, name="accounts")
+app.add_typer(commands_claims.app, name="claims")
+app.add_typer(commands_hook.app, name="hook")
 app.add_typer(commands_audit.app, name="manifest")
 app.command("audit")(audit_command)
 app.command("watch")(watch_command)

@@ -40,7 +40,10 @@ CONTRACT_FILENAME = "causalmesh.yaml"
 # core schema names them and validates their shape (`parse_sdk_sections`); a
 # typo in any *other* top-level key is still an error.
 _SDK_SECTIONS = {"agent", "tools"}
-_TOP_LEVEL = {"version", "identity", "roles", "policy", "evidence"} | _SDK_SECTIONS
+_TOP_LEVEL = {"version", "identity", "roles", "policy", "evidence", "enforcement"} | _SDK_SECTIONS
+# The enforcement layer's own section (`causalmesh.enforcement.config` reads
+# and validates it in full); the contract only checks the top-level shape.
+_ENFORCEMENT_KEYS = {"protocols", "boundary", "claims"}
 _AGENT_KEYS = {"id"}
 _TOOL_ENTRY_KEYS = {"mode"}
 _ALLOWED_TOOL_MODES = {"auto"}
@@ -111,6 +114,7 @@ class Contract:
     identity_keys_dir: Path | None = None
     checkpoints: tuple[Checkpoint, ...] = ()
     source: Path | None = None
+    enforcement: dict[str, Any] = field(default_factory=dict)
 
     def role(self, agent_id: str) -> Role | None:
         return next((role for role in self.roles if role.agent_id == agent_id), None)
@@ -184,6 +188,13 @@ class Contract:
         return any(_covers(path_match_key(declared), normalized) for declared in self.contested)
 
     def to_dict(self) -> dict[str, Any]:
+        out = self._core_dict()
+        if self.enforcement:
+            # Only when declared, so a contract without one keeps its shape.
+            out["enforcement"] = self.enforcement
+        return out
+
+    def _core_dict(self) -> dict[str, Any]:
         return {
             "arm": self.arm,
             "budgets": {key: f"{value:f}" for key, value in sorted(self.budgets.items())},
@@ -269,6 +280,11 @@ class Contract:
         identity_keys = identity.get("keys")
         identity_keys_dir = Path(identity_keys) if identity_keys else None
 
+        enforcement = raw.get("enforcement") or {}
+        if not isinstance(enforcement, dict):
+            raise ContractError("`enforcement` must be a mapping")
+        _reject_unknown(enforcement, _ENFORCEMENT_KEYS, "enforcement")
+
         checkpoints = tuple(
             _parse_checkpoint(entry, index)
             for index, entry in enumerate(policy.get("checkpoints") or [])
@@ -288,6 +304,7 @@ class Contract:
             budgets=_parse_budget(policy.get("budgets") or {}, "policy.budgets"),
             checkpoints=checkpoints,
             contested={str(key): str(value) for key, value in contested.items()},
+            enforcement=dict(enforcement),
             identity_keys_dir=identity_keys_dir,
             roles=roles,
             sign=bool(evidence.get("sign", True)),

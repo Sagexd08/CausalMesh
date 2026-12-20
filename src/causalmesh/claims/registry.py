@@ -81,6 +81,12 @@ class Claim:
     released_at_us: int | None = None
     status: ClaimStatus = ClaimStatus.ACTIVE
     renewals: int = 0
+    # Fencing token: strictly increasing per (run, path) across every grant.
+    # A writer presents it with each write; a write carrying a fence lower
+    # than the path's latest is from a holder whose lease lapsed and was
+    # taken over, and is refused (`may_write(fence=...)`). Not part of
+    # `to_dict`, so recorded evidence keeps its shape.
+    fence: int = 0
 
     def is_valid_at(self, now_us: int) -> bool:
         """Whether this claim blocks other writers at the given instant."""
@@ -146,7 +152,8 @@ CREATE TABLE IF NOT EXISTS claims (
     renewed_at_us INTEGER,
     released_at_us INTEGER,
     status        TEXT NOT NULL,
-    renewals      INTEGER NOT NULL DEFAULT 0
+    renewals      INTEGER NOT NULL DEFAULT 0,
+    fence         INTEGER NOT NULL DEFAULT 0
 );
 
 -- Lookups are always "the live claim on this path in this run".
@@ -191,6 +198,13 @@ class ClaimRegistry:
         self._connections: list[sqlite3.Connection] = []
         self._connections_lock = threading.Lock()
         self._connection.executescript(_SCHEMA)
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(claims)")}
+        if "fence" not in columns:
+            # A database written before fencing existed: add the column. Old
+            # claims carry fence 0, below anything issued from now on.
+            self._connection.execute(
+                "ALTER TABLE claims ADD COLUMN fence INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _connect(self) -> sqlite3.Connection:
         """Open one connection with the settings every caller depends on."""
@@ -272,6 +286,7 @@ class ClaimRegistry:
             released_at_us=row["released_at_us"],
             status=ClaimStatus(row["status"]),
             renewals=row["renewals"],
+            fence=row["fence"],
         )
 
     @staticmethod
@@ -285,7 +300,16 @@ class ClaimRegistry:
         """
         if not isinstance(path, str) or not path.strip():
             raise ClaimError(f"path must be a non-empty string, got {path!r}")
-        return normalize_text(path.strip().replace("\\", "/"))
+        text = path.strip()
+        # `Resource.path(...).identity` is `path:<name>`; the runner, the SDK
+        # and the hook used to lease under different spellings of one file
+        # (`src/a.py` and `path:src/a.py`), so the gate's claim rule never
+        # saw a lease the runner took. One key per file.
+        if text.startswith("path:"):
+            text = text[len("path:") :]
+        if text.startswith("./"):
+            text = text[2:]
+        return normalize_text(text.replace("\\", "/"))
 
     def _live_holder(
         self, connection: sqlite3.Connection, run_id: str, path: str, now_us: int
@@ -392,30 +416,147 @@ class ClaimRegistry:
                     reason="re-acquired by current holder",
                 )
 
-            try:
-                connection.execute(
-                    """
-                    INSERT INTO claims
-                        (claim_id, path, agent_id, run_id, issued_at_us, expires_at_us, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        claim_id,
-                        normalized,
-                        agent_id,
-                        run_id,
-                        now_us,
-                        now_us + duration_us,
-                        str(ClaimStatus.ACTIVE),
-                    ),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ClaimError(f"claim_id {claim_id!r} already exists") from exc
+            self._insert(connection, claim_id, normalized, agent_id, run_id, now_us, duration_us)
 
             row = connection.execute(
                 "SELECT * FROM claims WHERE claim_id = ?", (claim_id,)
             ).fetchone()
             return ClaimOutcome(granted=True, claim=self._row_to_claim(row), reason="granted")
+
+    @staticmethod
+    def _next_fence(connection: sqlite3.Connection, run_id: str, path: str) -> int:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(fence), 0) FROM claims WHERE run_id = ? AND path = ?",
+            (run_id, path),
+        ).fetchone()
+        return int(row[0]) + 1
+
+    def _insert(
+        self,
+        connection: sqlite3.Connection,
+        claim_id: str,
+        path: str,
+        agent_id: str,
+        run_id: str,
+        now_us: int,
+        duration_us: int,
+    ) -> None:
+        fence = self._next_fence(connection, run_id, path)
+        try:
+            connection.execute(
+                """
+                INSERT INTO claims
+                    (claim_id, path, agent_id, run_id, issued_at_us, expires_at_us, status,
+                     fence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    claim_id,
+                    path,
+                    agent_id,
+                    run_id,
+                    now_us,
+                    now_us + duration_us,
+                    str(ClaimStatus.ACTIVE),
+                    fence,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ClaimError(f"claim_id {claim_id!r} already exists") from exc
+
+    def acquire_many(
+        self,
+        *,
+        claim_prefix: str,
+        paths: list[str] | tuple[str, ...],
+        agent_id: str,
+        run_id: str,
+        now_us: int,
+        duration_us: int,
+    ) -> list[ClaimOutcome]:
+        """All of `paths` or none of them, in one transaction.
+
+        Two agents that each need X and Y and take them one at a time in
+        opposite orders can each end up with one. Here the whole set is
+        checked and granted under one `BEGIN IMMEDIATE`, so exactly one of
+        them gets both and the other holds nothing. When any path is held by
+        another agent, every path is refused: the outcomes for the paths that
+        were free say so ("not granted: ... part of an all-or-nothing
+        request") and a denial is recorded only for the paths actually held.
+        Paths are taken in sorted order; claim ids are `<prefix>:<n>`.
+        """
+        if duration_us <= 0:
+            raise ClaimError(f"duration_us must be positive, got {duration_us}")
+        normalized = sorted({self._normalize_path(p) for p in paths})
+        if not normalized:
+            raise ClaimError("acquire_many needs at least one path")
+        with self._write_transaction() as connection:
+            holders: dict[str, Claim | None] = {}
+            for path in normalized:
+                self._expire_stale(connection, run_id, path, now_us)
+                holders[path] = self._live_holder(connection, run_id, path, now_us)
+            blocked = {p: h for p, h in holders.items() if h is not None and h.agent_id != agent_id}
+            if blocked:
+                outcomes: list[ClaimOutcome] = []
+                for path in normalized:
+                    holder = blocked.get(path)
+                    if holder is None:
+                        outcomes.append(
+                            ClaimOutcome(
+                                False,
+                                None,
+                                f"not granted: {path!r} is free, but this all-or-nothing "
+                                f"request includes paths held by others",
+                            )
+                        )
+                        continue
+                    reason = (
+                        f"path {path!r} is held by {holder.agent_id!r} until "
+                        f"{holder.expires_at_us} (claim {holder.claim_id})"
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO denials
+                            (run_id, path, requesting_agent, holder_agent, holder_claim_id,
+                             reason, timestamp_us)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (run_id, path, agent_id, holder.agent_id, holder.claim_id, reason, now_us),
+                    )
+                    outcomes.append(ClaimOutcome(False, None, reason, holder=holder))
+                return outcomes
+            granted: list[ClaimOutcome] = []
+            for index, path in enumerate(normalized):
+                holder = holders[path]
+                if holder is not None:
+                    connection.execute(
+                        """
+                        UPDATE claims
+                        SET expires_at_us = ?, renewed_at_us = ?, renewals = renewals + 1
+                        WHERE claim_id = ?
+                        """,
+                        (now_us + duration_us, now_us, holder.claim_id),
+                    )
+                    claim_id = holder.claim_id
+                    reason = "re-acquired by current holder"
+                else:
+                    claim_id = f"{claim_prefix}:{index}"
+                    self._insert(connection, claim_id, path, agent_id, run_id, now_us, duration_us)
+                    reason = "granted"
+                row = connection.execute(
+                    "SELECT * FROM claims WHERE claim_id = ?", (claim_id,)
+                ).fetchone()
+                granted.append(ClaimOutcome(True, self._row_to_claim(row), reason))
+            return granted
+
+    def latest_fence(self, *, path: str, run_id: str) -> int:
+        """The highest fence ever issued on this path in this run (0: never claimed)."""
+        normalized = self._normalize_path(path)
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(fence), 0) FROM claims WHERE run_id = ? AND path = ?",
+            (run_id, normalized),
+        ).fetchone()
+        return int(row[0])
 
     def renew(self, *, claim_id: str, agent_id: str, now_us: int, duration_us: int) -> ClaimOutcome:
         """Extend a lease the caller still holds.
@@ -505,7 +646,15 @@ class ClaimRegistry:
         normalized = self._normalize_path(path)
         return self._live_holder(self._connection, run_id, normalized, now_us)
 
-    def may_write(self, *, path: str, agent_id: str, run_id: str, now_us: int) -> ClaimOutcome:
+    def may_write(
+        self,
+        *,
+        path: str,
+        agent_id: str,
+        run_id: str,
+        now_us: int,
+        fence: int | None = None,
+    ) -> ClaimOutcome:
         """Ask whether this agent could write to this path. **Read-only.**
 
         A path with no live holder is writable. This is deliberate — claims are
@@ -521,6 +670,21 @@ class ClaimRegistry:
         "a real write attempt was refused".
         """
         holder = self.check(path=path, run_id=run_id, now_us=now_us)
+        if fence is not None:
+            # A write from a lease that lapsed and was taken over carries an
+            # old fence. Without this check the paused holder resumes and
+            # overwrites the new holder's work (backlog (c)).
+            latest = self.latest_fence(path=path, run_id=run_id)
+            if fence < latest:
+                return ClaimOutcome(
+                    False,
+                    None,
+                    (
+                        f"write to {self._normalize_path(path)!r} denied: fence {fence} is stale "
+                        f"(latest {latest}); the lease lapsed and was taken over"
+                    ),
+                    holder=holder,
+                )
         if holder is None:
             return ClaimOutcome(True, None, "no live claim on this path")
         if holder.agent_id == agent_id:
