@@ -32,66 +32,70 @@ Check what it decided: `causalmesh policy show`.
 
 For a harness like Claude Code that calls a hook before every tool use.
 
-**`causalmesh policy check --stdin`** reads one JSON object from stdin --
-
-```bash
-echo '{"agent_id": "claude-code", "kind": "path", "name": "src/config.py"}' \
-  | causalmesh policy check --stdin --json
-```
-
--- and prints a verdict, exiting 0 (allowed) or 1 (refused). That JSON
-shape is CausalMesh's own, not any particular harness's hook protocol, so
-a small adapter script sits between them. For Claude Code specifically,
-whose `PreToolUse` hooks send `{tool_name, tool_input}` on stdin and expect
-`{hookSpecificOutput: {permissionDecision, permissionDecisionReason}}`
-back: [`docs/examples/claude-pretooluse.sh`](examples/claude-pretooluse.sh).
-
-Wire it into `.claude/settings.json`:
+**Recommended: the native hook, `causalmesh hook claude-code`** (built
+2026-12-20). It runs the enforcement layer (`docs/enforcement.md`) on every
+tool call: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, the read tools,
+`Bash` and `WebFetch`. Wire it for every tool:
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit",
-        "hooks": [{ "type": "command", "command": "docs/examples/claude-pretooluse.sh" }]
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "causalmesh hook claude-code" }]
       }
     ]
   }
 }
 ```
 
-**What this does and does not cover (checked 2026-10-12).**
+and start each session with its own identity (and, on a shared host, its
+own account; `docs/accounts.md`):
 
-- It refuses a `Write` or `Edit` on a path your contract assigns to another
-  role. That is the whole of what it enforces.
-- It never consults write leases: `policy check --stdin` builds its gate
-  without a claim registry (`src/causalmesh/cli/commands_policy.py:179`), so
-  another session's live claim does not change its answer. It does not
-  "prevent conflicting writes between Claude Code agents".
-- `MultiEdit`, `NotebookEdit` and `Bash` are not gated; the hook allows
-  them without asking the gate (`docs/examples/claude-pretooluse.sh:44-47`).
-- Every session is the one agent `claude-code` to the gate
-  (`docs/examples/claude-pretooluse.sh:57`).
-- It needs `jq` and `causalmesh` on `PATH`, and a valid `causalmesh.yaml`
-  at or above the hook's working directory. When any of those is missing, or
-  the payload is not a JSON object with a `tool_name`, or a `Write`/`Edit`
-  carries no `file_path`, the script prints a `deny` with a reason and exits
-  0 (`tests/integration/test_adoption_hook.py::TestHookFailsClosed`). Without
-  `jq` it denies every tool call it is given, so keep the `Write|Edit`
-  matcher above. Whether a real Claude Code session honours that deny is
-  still UNKNOWN (backlog entry (g)).
-- It has been run against synthesized JSON in a bash subprocess
-  (`tests/integration/test_adoption_hook.py`) on Windows, never against a
-  real `claude` session, and no agent behaviour has been observed.
+```bash
+causalmesh accounts exec rohit --agent lead -- claude
+# or, single user:  CAUSALMESH_AGENT_ID=lead claude
+```
 
-Each of these is a tracked item in `docs/backlog.md` under "Claim
-enforcement: what the audit of 2026-10-12 found missing".
+What it enforces:
 
-This is purely ephemeral: no chain, no ledger, no run. It answers one
-question and exits, the same as `causalmesh policy check` always has.
-Recording a durable history of what was gated over time is real, future
-work -- not something this path does today.
+- Every write, including the files a `Bash` command writes (`echo > f`,
+  `sed -i`, `cp`, `mv`, `rm`, `tee`, `git checkout`...), goes through
+  ownership, contested paths and the shared claim registry
+  (`enforcement.claims.database`), so another session's live lease refuses it
+  and the denial is recorded.
+- Writes stay inside the workspace root (after `..` and symlinks); protected
+  files (`.env`, keys) are neither read nor written; dangerous commands
+  (`sudo`, `rm -r /`, `curl | sh`, raw disk, `git push --force`...) are
+  refused unless allowed by name.
+- With an accounts file, a session can neither act as another account nor
+  read, name or switch to another account's Claude login or key.
+- Each session is its own agent (`CAUSALMESH_AGENT_ID`), never `claude-code`
+  for everyone; with accounts in force a session without one is refused.
+- On allow it prints nothing, so Claude Code's own permission prompts stay
+  in charge (answering `allow` would auto-approve the call). On refusal it
+  prints the `deny` decision with the protocol, rule and reason. Every
+  failure inside it is a refusal. It needs only `causalmesh` (no `jq`).
+
+What is still unproven: whether a real Claude Code session honours the
+`deny` (backlog entry (g)); `tests/integration/test_native_hook.py` drives
+the hook as a subprocess with synthesized payloads.
+
+**Legacy: the shell adapter.** `causalmesh policy check --stdin` reads one
+JSON object and prints a verdict, exiting 0 (allowed) or 1 (refused):
+
+```bash
+echo '{"agent_id": "claude-code", "kind": "path", "name": "src/config.py"}' \
+  | causalmesh policy check --stdin --json
+```
+
+[`docs/examples/claude-pretooluse.sh`](examples/claude-pretooluse.sh) adapts
+it to Claude Code. It gates `Write` and `Edit` only, under the one identity
+`claude-code`, without leases, and needs `jq`; it is kept for existing
+setups and fails closed as before
+(`tests/integration/test_adoption_hook.py::TestHookFailsClosed`). Use the
+native hook for anything new.
 
 ## 3. Gate a real agent's model traffic (OpenAI-compatible endpoint)
 

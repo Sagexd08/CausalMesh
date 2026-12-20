@@ -135,7 +135,7 @@ class TestTwoAgentsContendingForOnePath:
         assert len(rows) == 1
         assert rows[0]["requesting_agent"] == "bob"
         assert rows[0]["holder_agent"] == "alice"
-        assert rows[0]["path"] == "path:src/a.py"
+        assert rows[0]["path"] == "src/a.py"
         assert rows[0]["run_id"] == mesh.run_id
         assert registry.denials(run_id=mesh.run_id) == rows
 

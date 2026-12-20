@@ -1535,3 +1535,35 @@ boundary, then implement and test one authorized policy-change path, refusal
 for unauthorized changes, signed/auditable change evidence, and offline
 verification. Until then policy and key changes are controlled by whoever can
 change the host files or launch the process.
+
+## Status updates of 2026-12-20
+
+Appended rather than written into each entry above, so the line numbers
+`docs/claims-ledger.md` cites in this file stay valid. Each line names the
+entry it updates.
+
+- **"Runner leases are taken under raw paths, so `ContractGate`'s claim rule never fires on them": fixed.** `ClaimRegistry._normalize_path` strips a `path:` prefix and a leading `./`, so the runner's `src/a.py` and the gate's `path:src/a.py` are one key and the claim rule fires on runner leases. Denials record the bare path (`tests/sdk/test_claims.py` updated; `tests/unit/test_claims_hardening.py::TestOneKeyPerFile`). This changes what a contract-gated C3 run measures from this date: leases refuse alongside ownership. Earlier results are not re-labelled.
+- **(a) "The Claude Code hook never consults claims": fixed for the native hook.** `causalmesh hook claude-code` runs the `contract` protocol with the shared `ClaimRegistry` (`enforcement.claims.database`) on the wall clock the leases are taken on, refuses a write another session holds, and records the denial. The acceptance test as written: `tests/integration/test_native_hook.py::test_another_sessions_live_lease_refuses_the_write`. The legacy shell adapter is unchanged.
+- **(b) "The hook covers `Write` and `Edit` only": fixed for the native hook.** `MultiEdit` (`file_path`), `NotebookEdit` (`notebook_path`) and `Bash` are gated; `enforcement.shell` lists the files a command writes, which go through ownership, leases and the workspace root. Recorded decision for `Bash`: commands whose writes cannot be seen (`python -c`, `bash -c`, `eval`) are opaque and allowed unless `enforcement.boundary.opaque: deny`. Tests: `test_native_hook.py::test_every_write_tool_is_gated`, `tests/unit/test_enforcement.py::TestContractProtocol`. The `NotebookEdit` field name is still this repository's reading of Claude Code ((g)).
+- **(c) "No fencing tokens": built.** `Claim.fence`, strictly increasing per (run, path); `may_write(fence=N)` refuses a stale fence. `tests/unit/test_claims_hardening.py::TestFencing`. Claude Code's `Write` carries no fence, so through the hook a lapsed holder is stopped by the live-holder check only.
+- **(d) "No automatic lease renewal or heartbeat": built.** `causalmesh.claims.LeaseKeeper`; the unread `lease:` block was removed from `docs/claims.md`. `TestLeaseKeeper`.
+- **(e) "No atomic multi-resource acquire": built.** `ClaimRegistry.acquire_many`, used by `causalmesh claims acquire A B`. `TestAcquireMany::test_opposite_orders_across_processes_one_winner`. Handoff is still release-then-acquire.
+- **(f) "The runner discards `ClaimOutcome`": fixed.** A refused lease fails the run before any agent acts, with the refusal in `RunResult.error` (`tests/integration/test_runner_lease_refusal.py`).
+- **(h) native hook:** needs no `jq`; every bad input, a missing contract and a broken configuration print a `deny` with a reason and exit 0 (`tests/integration/test_native_hook.py`).
+- **(j) "The hook gives every session the same identity": fixed for the native hook.** The agent id comes from `CAUSALMESH_AGENT_ID` (set by `causalmesh accounts exec` or the operator) or `--agent`, never from the tool input; with an accounts file in force a session without one is refused. `test_native_hook.py::test_two_sessions_are_two_agents`.
+- **Still open from that audit:** (g) no recorded run of a real `claude` session (needs a real login and spend), and (i) no cross-machine coordinator (the registry is SQLite on one filesystem).
+
+### Accounts are enforced by CausalMesh, not by the operating system
+
+**Status: built, with this limit.** `serve --accounts`, the connectors and
+the `account-boundary` protocol keep each agent on its own account's
+credentials (`docs/accounts.md`). Someone with a shell as the same Unix user
+can still read another person's files directly. One Unix user per person is
+the strong boundary, and it is a deployment step, not code.
+
+### The shell reading is static
+
+**Status: by design, recorded.** `enforcement.shell` reads a command line; it
+does not trace the process. Opaque inline code and scripts the agent wrote
+itself are not inspected (allowed unless `opaque: deny`). A process jail is
+`isolation/`.

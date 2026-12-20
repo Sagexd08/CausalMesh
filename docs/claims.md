@@ -134,33 +134,46 @@ hashing the target before and after: the gate refuses, the write does not
 happen, and the file is byte-identical
 (`test_a_denied_write_leaves_the_file_byte_identical`).
 
-Default lease parameters (§21), configurable rather than hard-coded:
+Lease length and renewal are set by the caller, not read from a config
+block: the experiment runner takes its duration from `RunConfig.lease_us`;
+`causalmesh claims acquire --minutes N` and `LeaseKeeper(interval_s=...,
+duration_us=...)` take theirs as arguments. (An earlier version of this page
+showed a `lease:` block with `renewal_interval_seconds`; nothing ever read
+it, so it has been removed rather than left to read like behaviour.)
 
-```yaml
-lease:
-  duration_seconds: 120
-  renewal_interval_seconds: 30
-```
+## Fencing, renewal and multi-path acquire (built 2026-12-20)
+
+- **Fencing tokens.** Every grant carries `Claim.fence`, strictly increasing
+  per (run, path) across all grants, persisted with the claim. A writer
+  passes its fence to `may_write(..., fence=N)`; a fence lower than the
+  path's latest is refused ("the lease lapsed and was taken over"), so a
+  paused holder that resumes after its lease was taken cannot overwrite the
+  new holder's work. A database from before fencing is migrated in place
+  (old claims carry fence 0).
+- **Automatic renewal.** `causalmesh.claims.keeper.LeaseKeeper` renews a set
+  of claims on a background thread and releases them on exit. A refused
+  renewal (the lease already lapsed and was taken) is recorded in
+  `keeper.lost` and not retried; the holder's next fenced write is refused.
+- **All-or-nothing acquire.** `ClaimRegistry.acquire_many(paths=...)` checks
+  and grants the whole set in one `BEGIN IMMEDIATE` transaction, in sorted
+  order: of two agents that each want {X, Y}, exactly one gets both and the
+  other holds neither. `causalmesh claims acquire A B C` uses it.
+- **One key per file.** The registry strips a `path:` prefix and a leading
+  `./`, so a lease the runner takes on `src/a.py` and the gate's question
+  about `path:src/a.py` are the same key. Denials now record the bare path.
 
 ## What this does not do
 
 - **No queueing or fairness.** A denied agent is told who holds the path and
   until when; it is not placed in a queue. Lease-wait time is therefore a
   property of agent retry behaviour, and is measured rather than designed.
-- **No configuration is read from the `lease:` block above.** Nothing in
-  `src/` reads `duration_seconds` or `renewal_interval_seconds` (a search of
-  `src/` for `renewal_interval` finds nothing); the experiment runner takes
-  its duration from `RunConfig.lease_us` (`src/causalmesh/tasks/runner.py:72`).
-  The block documents the intended §21 defaults, not behaviour.
-- **No automatic renewal.** Nothing calls `ClaimRegistry.renew` on a timer
-  or on activity (a search of `src/` finds no caller), so a holder that
-  works longer than its lease loses the path unless it renews by hand.
-- **No fencing tokens.** A holder whose lease lapsed mid-write is not
-  stopped at the resource; the registry has no per-resource token that a
-  write could be checked against.
-- **No atomic multi-path acquire.** `acquire` takes one path. A caller that
-  needs several takes them one at a time and can end up holding some.
-  Handoff is a `release` followed by an `acquire`, not one transaction.
+- **The fence is checked where a writer presents it.** The SDK and
+  `may_write` take a fence; Claude Code's own `Write` tool carries none, so
+  through the hook a lapsed holder is stopped by the live-holder check, not
+  by its fence.
+- **Handoff is still release-then-acquire.** `acquire_many` makes a set
+  atomic; passing a held path directly to another agent is not one
+  transaction.
 - **No deadlock detection.** Leases expire, which bounds any wait, but a
   cyclic wait among agents is not detected as such.
 - **No cross-machine coordination.** SQLite serializes within one filesystem.
