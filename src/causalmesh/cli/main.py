@@ -17,6 +17,7 @@ import typer
 
 from causalmesh import __version__
 from causalmesh.cli import (
+    commands_accounts,
     commands_audit,
     commands_experiment,
     commands_policy,
@@ -90,6 +91,7 @@ app.command(
 )(agreement_command)
 app.add_typer(commands_policy.app, name="policy")
 app.add_typer(commands_serve.app, name="serve")
+app.add_typer(commands_accounts.app, name="accounts")
 app.add_typer(commands_audit.app, name="manifest")
 app.command("audit")(audit_command)
 app.command("watch")(watch_command)

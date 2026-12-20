@@ -19,6 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from causalmesh import __version__
+from causalmesh.accounts import AccountBook, AccountError, UsageMeter, tokens_from_completion
 from causalmesh.events.schema import EventIdentity, EventType
 from causalmesh.gateway.tool import is_async_callable
 from causalmesh.policy.checkpoints import AutoDenyHandler, SignedCheckpointHandler
@@ -149,6 +150,8 @@ def create_app(
     credentials: Sequence[Credential] | None = None,
     tokens_file: str | os.PathLike[str] | None = None,
     clock: Callable[[], float] = time.time,
+    accounts: AccountBook | None = None,
+    usage: UsageMeter | None = None,
 ) -> FastAPI:
     """Application factory.
 
@@ -169,6 +172,15 @@ def create_app(
         A malformed reload keeps the last good set (see `server/credentials.py`).
     clock: seconds since the epoch, used to judge expiry; injectable for tests.
     auth_disabled: the explicit switch for dev mode (no auth).
+    accounts: who pays for which agent's model calls (`causalmesh.accounts`).
+        When given, a chat call is forwarded with the calling agent's own
+        account's upstream key and counted against that account's daily
+        limits; an agent with no account, or an account with no key, is
+        refused rather than given anyone else's. `upstream_api_key` (one key
+        for everyone) contradicts it and is refused. A chat call must come
+        from a token bound to an agent, so a caller cannot name another
+        person's agent to spend their account.
+    usage: the per-account usage meter; one in memory is made when omitted.
     max_body_bytes: requests larger than this are refused with 413.
     rate_limit_per_minute: when set, at most this many requests a minute per
         credential, in this process, with 429 and `Retry-After` beyond it.
@@ -201,6 +213,11 @@ def create_app(
             "runtime_instance_id must be 1-64 letters, digits, or . _ : -, starting with a letter or digit"
         )
     upstream_host = _upstream_host(upstream_base_url) if upstream_base_url else None
+    if accounts is not None and upstream_api_key:
+        raise ValueError(
+            "upstream_api_key gives every agent one shared key, which contradicts accounts; "
+            "name each account's key in the accounts file instead"
+        )
     if mesh is None:
         mesh = CausalMesh.from_config(str(config_path))
     unknown_agents = sorted(
@@ -212,6 +229,16 @@ def create_app(
             f"agent_tokens names agents this session has no key for: {unknown_agents}; "
             "declare them under `roles` in causalmesh.yaml"
         )
+
+    if accounts is not None:
+        stray = sorted(accounts.agents - set(mesh.agents))
+        if stray:
+            raise ValueError(
+                f"the accounts file names agents this session has no key for: {stray}; "
+                "declare them under `roles` in causalmesh.yaml"
+            )
+        if usage is None:
+            usage = UsageMeter(clock=clock)
 
     store = (
         CredentialStore()
@@ -268,6 +295,8 @@ def create_app(
     app.state.credentials = store
     app.state.auth_disabled = auth_disabled
     app.state.runtime_instance_id = runtime_instance_id
+    app.state.accounts = accounts
+    app.state.usage = usage
 
     # `CausalMesh` is not thread-safe: the relay's chain head, the gate's
     # verdict list and the event counter are plain state, and a call reads
@@ -463,6 +492,10 @@ def create_app(
         # How the agent was established, recorded on the event so a reader of
         # the chain can tell a credential from a claim (as chat events do).
         annotations = _identity_fields(principal, app.state.runtime_instance_id)
+        if accounts is not None:
+            owner = accounts.account_of(body.agent_id)
+            if owner is not None:
+                annotations["account_id"] = owner.account_id
 
         try:
             async with exec_lock:
@@ -585,13 +618,38 @@ def create_app(
                 },
             )
 
+        # Accounts: whose credential and allowance this call uses. Decided
+        # before the gate so that a refusal here is recorded like any other.
+        account = None
+        account_refusal: tuple[int, str, str] | None = None
+        if accounts is not None:
+            account = accounts.account_of(agent_id)
+            if principal.agent_id is None and not app.state.auth_disabled:
+                account_refusal = (
+                    403,
+                    "account-binding",
+                    "accounts are configured, so a chat call needs a token bound to an agent; "
+                    "an unbound token could name any person's agent and spend their account",
+                )
+            elif account is None:
+                account_refusal = (
+                    403,
+                    "account",
+                    f"agent {agent_id!r} belongs to no account, so it has no credential of its "
+                    "own; it is never given another account's",
+                )
+
         # Gate and record under the lock, so this cannot interleave with a tool
         # call mutating the same chain. The upstream call is made after it.
         async with exec_lock:
             # The session's logical clock, the one `/execute` is stamped on.
             # The wall time is kept for the unsigned envelope only.
             now_us, wall_us = m._gateway._stamp(None)
-            if not upstream_url:
+            if account_refusal is not None:
+                allowed = False
+                reason = account_refusal[2]
+                rule = account_refusal[1]
+            elif not upstream_url:
                 allowed = True
                 reason = "no upstream configured; recorded only"
                 rule = "no-upstream"
@@ -608,6 +666,25 @@ def create_app(
                     allowed = False
                     reason = str(exc)
                     rule = "malformed"
+                if allowed and account is not None:
+                    try:
+                        has_key = account.upstream_api_key() is not None
+                    except AccountError as exc:
+                        has_key = False
+                        log.warning("account %r credential unusable: %s", account.account_id, exc)
+                    if not has_key:
+                        allowed = False
+                        rule = "account-credential"
+                        reason = (
+                            f"account {account.account_id!r} has no usable upstream key; "
+                            "the call is refused rather than sent on another account's"
+                        )
+                    else:
+                        decision = app.state.usage.admit(account)
+                        if not decision.allowed:
+                            allowed = False
+                            rule = decision.rule
+                            reason = decision.reason
 
             identity = EventIdentity(
                 experiment_id="serve",
@@ -633,6 +710,7 @@ def create_app(
                     # How the agent was established, and by which credential,
                     # so a reader of the chain can tell a claim from a credential.
                     **_identity_fields(principal, app.state.runtime_instance_id),
+                    **({"account_id": account.account_id} if account is not None else {}),
                 },
             )
             if ingested.accepted:
@@ -653,7 +731,13 @@ def create_app(
             )
 
         if not allowed:
-            status_code = 402 if rule in ("allowlist", "ceiling", "budget") else 403
+            status_code = (
+                402
+                if rule in ("allowlist", "ceiling", "budget")
+                else 429
+                if rule == "account-limit"
+                else 403
+            )
             return JSONResponse(
                 status_code=status_code,
                 content={
@@ -689,6 +773,23 @@ def create_app(
 
         url = upstream_url.rstrip("/") + "/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
+        if account is not None:
+            # Read again at send time: the account's own key, never the operator's.
+            try:
+                upstream_key = account.upstream_api_key()
+            except AccountError:
+                upstream_key = None
+            if not upstream_key:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "message": "the account's upstream key disappeared before sending",
+                            "type": "causalmesh_refused",
+                            "rule": "account-credential",
+                        }
+                    },
+                )
         if upstream_key:
             headers["Authorization"] = f"Bearer {upstream_key}"
 
@@ -711,6 +812,9 @@ def create_app(
                 content={"error": {"message": message, "type": "causalmesh_upstream_error"}},
             )
 
+        if account is not None:
+            app.state.usage.settle(account, tokens=tokens_from_completion(payload))
+            payload.setdefault("causalmesh", {})["account_id"] = account.account_id
         payload.setdefault("causalmesh", {})["gated"] = True
         return JSONResponse(
             status_code=200, content=payload, headers={"X-CausalMesh-Verdict": "allowed"}

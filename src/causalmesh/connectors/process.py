@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from causalmesh.accounts import Account, AccountError, agent_environment, is_credential
+
 DEFAULT_TIMEOUT_S = 300
 
 
@@ -152,11 +154,42 @@ async def invoke(
     workspace: Path,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     env: dict[str, str] | None = None,
+    account: Account | None = None,
+    agent_id: str | None = None,
 ) -> AgentInvocation:
-    """Run one agent turn in `workspace` and read back what it said."""
+    """Run one agent turn in `workspace` and read back what it said.
+
+    With `account`, the process starts on that account's credentials and no
+    others (`accounts.agent_environment`): the inherited environment is
+    scrubbed of every credential, including the operator's `HOME`-based
+    login when the account names its own. `env` may not add a credential
+    back, because that is exactly how another account's key would arrive.
+    Without `account` the process inherits this process's environment, which
+    is only right when one person runs everything on their own login.
+    """
     workspace = Path(workspace)
     if not workspace.is_dir():
         raise ConnectorError(f"workspace {workspace} does not exist")
+    if account is not None:
+        if not agent_id:
+            raise ConnectorError("an account-bound invocation needs the agent_id it runs as")
+        if agent_id not in account.agents:
+            raise ConnectorError(
+                f"agent {agent_id!r} is not in account {account.account_id!r}; "
+                "an agent never runs on another account's credentials"
+            )
+        smuggled = sorted(k for k in (env or {}) if is_credential(k))
+        if smuggled:
+            raise ConnectorError(
+                f"env may not set credentials for an account-bound agent: {smuggled}"
+            )
+        try:
+            base = agent_environment(account, agent_id=agent_id, command=spec.command)
+        except AccountError as exc:
+            raise ConnectorError(str(exc)) from None
+        child_env = {**base, "NO_COLOR": "1", **(env or {})}
+    else:
+        child_env = {**os.environ, "NO_COLOR": "1", **(env or {})}
 
     command = _resolve(spec.command)
     loop = asyncio.get_running_loop()
@@ -169,7 +202,7 @@ async def invoke(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         stdin=asyncio.subprocess.DEVNULL,
-        env={**os.environ, "NO_COLOR": "1", **(env or {})},
+        env=child_env,
     )
 
     try:
