@@ -12,3 +12,10 @@ NODE_VERSION = "22"
 # Linux native bindings (SWC, lightningcss, tailwind oxide) are optional
 # dependencies; without them `next build` fails on Netlify's Linux image.
 NPM_FLAGS = "--include=optional"
+
+# The site is server-rendered in part (the /docs markdown negotiation in
+# proxy.ts, the search API), so it needs Netlify's Next.js runtime. Named
+# explicitly: without it Netlify published `.next` as plain files and every
+# path answered 404.
+[[plugins]]
+package = "@netlify/plugin-nextjs"
