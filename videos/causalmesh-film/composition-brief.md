@@ -51,7 +51,7 @@ one refusal. It replaces `videos/causalmesh-motion`.
 - Angle: see `brag-plan.md`
 - Hook: "Two agents." / "One file." while two signal lines race to one gate node
 - Outro: the two-bar mark lands on the 27.30s strong cue, then "CausalMesh",
-  "Gate the next action.", `causalmesh.vercel.app`
+  "Gate the next action.", `causalmesh.netlify.app`
 - Avoid: generic SaaS language, neon, purple AI gradients, glassmorphism,
   floating orbs, particle clouds, waveform graphics, any metric about agent
   behaviour
