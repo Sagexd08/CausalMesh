@@ -92,6 +92,22 @@ def serve_command(
     upstream_api_key: Annotated[
         str | None, typer.Option("--upstream-api-key", envvar="CAUSALMESH_UPSTREAM_API_KEY")
     ] = None,
+    accounts_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--accounts",
+            envvar="CAUSALMESH_ACCOUNTS_FILE",
+            help="Accounts file: each agent's own upstream key and daily limits. Agents share "
+            "the chain and claims, never a credential. Replaces --upstream-api-key.",
+        ),
+    ] = None,
+    usage_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--usage-db",
+            help="SQLite file for per-account usage, so a restart does not reset daily limits.",
+        ),
+    ] = None,
     api_token: Annotated[
         str | None,
         typer.Option(
@@ -513,6 +529,18 @@ def serve_command(
     # A token that was given is always enforced, `--dev` or not: `--dev` only
     # permits running without one, it does not switch a supplied one off.
     tokens = {api_token} if api_token else None
+    account_book = None
+    usage_meter = None
+    if accounts_file is not None:
+        from causalmesh.accounts import AccountBook, AccountError, UsageMeter
+
+        try:
+            account_book = AccountBook.load(accounts_file)
+        except AccountError as exc:
+            mesh.close()
+            fail(str(exc), hint="Run `causalmesh accounts check` against the file.")
+            raise typer.Exit(Exit.USAGE) from None
+        usage_meter = UsageMeter(usage_db)
     try:
         fastapi_app = create_app(
             mesh=mesh,
@@ -526,6 +554,8 @@ def serve_command(
             upstream_api_key=upstream_api_key,
             max_body_bytes=max_body_bytes,
             rate_limit_per_minute=rate_limit,
+            accounts=account_book,
+            usage=usage_meter,
         )
     except ValueError as exc:
         mesh.close()
@@ -551,6 +581,16 @@ def serve_command(
     if tokens_file is not None:
         reload_hint = "on change or SIGHUP" if hasattr(signal, "SIGHUP") else "on change"
         note(f"credentials are re-read from {tokens_file} ({reload_hint}); a bad edit is ignored")
+    if account_book is not None:
+        note(
+            f"accounts: {len(account_book.accounts)} from {accounts_file}; each chat call uses "
+            "its own agent's account key and limits"
+        )
+    elif upstream and upstream_api_key:
+        note(
+            "one --upstream-api-key serves every agent: everyone's calls spend that one account. "
+            "Use --accounts when more than one person's agents connect."
+        )
     if upstream:
         note(f"forwarding allowed calls to {upstream}")
     else:

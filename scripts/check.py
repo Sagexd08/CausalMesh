@@ -44,6 +44,7 @@ MYPY_ENFORCED = (
     "src/causalmesh/verifier",
     "src/causalmesh/policy",
     "src/causalmesh/hooks",
+    "src/causalmesh/accounts",
 )
 
 

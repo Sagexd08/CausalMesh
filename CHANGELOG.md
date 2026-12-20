@@ -10,6 +10,21 @@ inside it is in the commit log, and what is deliberately absent is in
 
 ## [Unreleased]
 
+### Security
+
+- **Accounts: shared context, separate credentials and usage** (`docs/accounts.md`). On a
+  shared host, one person's agents ran on another person's Claude login: `serve` forwarded
+  every agent's chat call with one `--upstream-api-key`, and the `claude`/`codex` connectors
+  started the CLI with the operator's whole environment, `HOME` and `ANTHROPIC_API_KEY`
+  included. `causalmesh.accounts.yaml` now names, per account, where its own credential lives
+  and its daily limits. `serve --accounts` forwards each call with the calling agent's own
+  account key, refuses an agent with no account or no key instead of falling back, refuses an
+  unbound token on the chat path, counts usage per account (`--usage-db`), and records
+  `account_id` in the chain. The connectors take `account=` and start the CLI with every
+  credential scrubbed and only that account's added back. `causalmesh accounts check | usage |
+  exec` validate the file, show usage, and start `claude` on one account's login. Two accounts
+  that name the same credential are refused at load.
+
 ### Added
 
 - **`causalmesh report`, and the inference primitives under it.** Per-arm counts with Wilson
